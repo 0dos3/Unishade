@@ -420,6 +420,7 @@ private:
     void EndFrameTimer();
     void CollectFrameTimers(bool wait);
     void LogFigures();
+    void LogInterval();
 
     const UnishadeHost& host;
     std::wstring directory;
@@ -555,6 +556,8 @@ private:
 
     // What Depth measures, for the log line every half minute and for since it started. Only the main thread uses them.
     Clock::time_point statisticsSince = Clock::now();
+    // The card the results in interval came from, so a line never puts one card's results under another's name.
+    std::string intervalCard;
     std::vector<Series> interval = MakeFigures();
     std::vector<Series> total = MakeFigures();
     std::array<FrameTimer, 6> frameTimers;
@@ -1683,6 +1686,29 @@ void Depth::CollectFrameTimers(bool wait)
     }
 }
 
+// Writes to the log what Depth measured since the last such line, then starts over. It is written every half minute,
+// and sooner when results start to come from another card.
+void Depth::LogInterval()
+{
+    if (const uint64_t estimates = interval[kLatency].Count())
+    {
+        const auto mean = [&](Figure figure) { return interval[figure].Mean(); };
+        Log(UNISHADE_LOG_INFO,
+            "%llu estimates in %lld s on %s, %.1f ms each from frame to result (%.1f in 95%%), %.1f ms to hand over, %.1f ms for the model. "
+            "On Unishade's card a frame took %.2f ms to copy and shrink, and %.2f ms to make DEPTH. DEPTH's frame was %.0f ms old as effects "
+            "read it (%.0f in 95%%). Since starting: %llu frames skipped while the model ran, %llu results dropped as stale, %llu failures "
+            "of the other card.",
+            static_cast<unsigned long long>(estimates),
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - statisticsSince).count()),
+            intervalCard.c_str(), mean(kLatency), interval[kLatency].Percentile(0.95), mean(kSubmit), mean(kModel),
+            mean(kCopy) + mean(kPreprocess), mean(kPeak) + mean(kSmooth) + mean(kUpsample), mean(kAge), interval[kAge].Percentile(0.95),
+            skipped, discarded, otherFailures);
+    }
+    statisticsSince = Clock::now();
+    for (Series& series : interval)
+        series.Clear();
+}
+
 // Writes to the log what Depth measured since it started, for depth_check and for reports of problems.
 void Depth::LogFigures()
 {
@@ -1841,6 +1867,12 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
                 {
                     Publish();
                     const double latency = std::chrono::duration<double, std::milli>(Clock::now() - requestedAt).count();
+                    if (intervalCard != ModelCard())
+                    {
+                        if (!intervalCard.empty())
+                            LogInterval();
+                        intervalCard = ModelCard();
+                    }
                     Record(kLatency, latency);
                     RecordRunTimes();
                     placement.Observe(latency);
@@ -1861,24 +1893,7 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
         }
     }
     if (Clock::now() - statisticsSince >= kStatisticsInterval)
-    {
-        if (const uint64_t estimates = interval[kLatency].Count())
-        {
-            const auto mean = [&](Figure figure) { return interval[figure].Mean(); };
-            Log(UNISHADE_LOG_INFO,
-                "%llu estimates in %lld s on %s, %.1f ms each from frame to result (%.1f in 95%%), %.1f ms to hand over, %.1f ms for the model. "
-                "On Unishade's card a frame took %.2f ms to copy and shrink, and %.2f ms to make DEPTH. DEPTH's frame was %.0f ms old as effects "
-                "read it (%.0f in 95%%). Since starting: %llu frames skipped while the model ran, %llu results dropped as stale, %llu failures "
-                "of the other card.",
-                static_cast<unsigned long long>(estimates),
-                static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - statisticsSince).count()), ModelCard(),
-                mean(kLatency), interval[kLatency].Percentile(0.95), mean(kSubmit), mean(kModel), mean(kCopy) + mean(kPreprocess),
-                mean(kPeak) + mean(kSmooth) + mean(kUpsample), mean(kAge), interval[kAge].Percentile(0.95), skipped, discarded, otherFailures);
-        }
-        statisticsSince = Clock::now();
-        for (Series& series : interval)
-            series.Clear();
-    }
+        LogInterval();
 
     // The shared textures and fence belong to the removed device. Asking for the model again makes the worker create a
     // new device first. CreateShared opens its fence after that.
