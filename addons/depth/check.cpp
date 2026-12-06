@@ -1,7 +1,7 @@
 // Runs a moving picture through the Depth add-on as Unishade does, without a window, and says how steady its depth is
 // and how sharp its edges are.
 // depth_check <Depth.dll> <add-on folder> <image> <output folder> [--size WxH] [--frames N] [--hold N] [--scroll X]
-//     [--fps N] [--detail N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]
+//     [--fps N] [--detail N] [--gpu N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]
 // The picture is a part of the image, the size given, that moves across it by scroll pixels a frame for frames frames
 // and then stays for hold frames. With --part, the picture stays still and a rectangle from the other image moves
 // across it instead. With --cut, the picture comes from the other image from moving frame cut-at on. With --hud, still
@@ -10,7 +10,9 @@
 // every frame gets noise of its own, with a deviation of N levels of 255, and the add-on is told the picture changed,
 // as a game's picture does even where nothing in it moves. The add-on folder holds the model and ONNX Runtime. The
 // depth of the last moving frame and of the last frame are written as PNG, with the normals effects would make of them,
-// and the figures of every frame to frames.csv.
+// and the figures of every frame to frames.csv. --gpu sets Run the model on, by its place in the list: 1 for another
+// graphics card when it keeps up, 2 for another one. With UNISHADE_DEPTH_SAME_CARD=1 in the environment, the add-on takes
+// the card Unishade draws with for the other one too, which runs the path between two cards on a computer with one.
 
 #include <unishade_addon.h>
 
@@ -263,7 +265,7 @@ int Main(int argc, wchar_t** argv)
     if (argc < 5)
     {
         std::printf("depth_check <Depth.dll> <add-on folder> <image> <output folder> [--size WxH] [--frames N] [--hold N] [--scroll X]\n"
-                    "    [--fps N] [--detail N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]\n");
+                    "    [--fps N] [--detail N] [--gpu N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]\n");
         return 2;
     }
     const std::filesystem::path module = std::filesystem::absolute(argv[1]), output = argv[4];
@@ -271,7 +273,7 @@ int Main(int argc, wchar_t** argv)
     if (folder.back() != '\\' && folder.back() != '/')
         folder += '\\';
     int width = 1280, height = 720, frames = 120, hold = 60, scroll = 4, fps = 60, cutAt = -1;
-    float detail = 1, dark = 0, grain = 0;
+    float detail = 1, gpu = 0, dark = 0, grain = 0;
     bool hud = false;
     const wchar_t* partFile = nullptr;
     const wchar_t* cutFile = nullptr;
@@ -294,6 +296,8 @@ int Main(int argc, wchar_t** argv)
             fps = std::max(1, _wtoi(value));
         else if (option == L"--detail")
             detail = static_cast<float>(_wtoi(value));
+        else if (option == L"--gpu")
+            gpu = static_cast<float>(_wtoi(value));
         else if (option == L"--part")
             partFile = value;
         else if (option == L"--cut")
@@ -421,6 +425,8 @@ int Main(int argc, wchar_t** argv)
     for (uint32_t i = 0; i < addon->settingCount; ++i)
         std::copy_n(addon->settings[i].defaultValue, 4, settings[i].data());
     settings[0][0] = detail;
+    if (settings.size() > 1)
+        settings[1][0] = gpu;
 
     std::vector<uint8_t> picture(size_t(width) * height * 4);
     // Drawing new noise for every frame would take longer than a frame, so each frame reads this from a place of its
