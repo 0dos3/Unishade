@@ -280,6 +280,22 @@ struct Engine
         const bool copies = !bridge || bridge->GetCompletedValue() >= bridgeValue;
         return queue && copies;
     }
+
+    // Releases what is made on Unishade's card for the path between the cards, once its copy queue is done with it, or
+    // that card was removed. The other card holds its own references to the shared heap and fences, so whatever it still
+    // runs keeps them. Nothing else on Unishade's card then holds its device, which has to be released entirely before
+    // a new one can be made after it was removed, even while the other card still has work.
+    void ReleaseUnishadeSide()
+    {
+        if (!other || (bridge && bridge->GetCompletedValue() < bridgeValue))
+            return;
+        crossInput = nullptr;
+        crossOutput = nullptr;
+        heap = nullptr;
+        toOther = nullptr;
+        fromOtherHere = nullptr;
+        bridge = nullptr;
+    }
 };
 
 class Depth
@@ -861,6 +877,7 @@ void Depth::Retire(std::unique_ptr<Engine> old)
         WaitFor(old->bridge.get(), old->bridgeValue, 1000);
     if (old->Finished())
         return;
+    old->ReleaseUnishadeSide();
     Log(UNISHADE_LOG_WARNING, "%s still has work it was given, so what that work uses is kept until it is done.",
         old->other ? otherName.c_str() : "Unishade's graphics card");
     if (old->other)
@@ -870,6 +887,8 @@ void Depth::Retire(std::unique_ptr<Engine> old)
 
 void Depth::DrainRetired()
 {
+    for (const std::unique_ptr<Engine>& old : retired)
+        old->ReleaseUnishadeSide();
     std::erase_if(retired, [](const std::unique_ptr<Engine>& old) { return old->Finished(); });
     otherRetired = std::any_of(retired.begin(), retired.end(), [](const std::unique_ptr<Engine>& old) { return old->other; });
 }
