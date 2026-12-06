@@ -30,13 +30,13 @@ if(WIN32)
     # The test's names outside ASCII are UTF-8 in the source.
     target_compile_options(old_settings_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
 
-    # Where the Depth add-on runs its model, and which of its results it keeps, which need no graphics card to check.
-    unishade_test(depth_placement_tests)
-    target_include_directories(depth_placement_tests PRIVATE "${CMAKE_SOURCE_DIR}/addons")
-    target_compile_options(depth_placement_tests PRIVATE /W4 /permissive- /EHsc)
-    unishade_test(depth_job_tests)
-    target_include_directories(depth_job_tests PRIVATE "${CMAKE_SOURCE_DIR}/addons")
-    target_compile_options(depth_job_tests PRIVATE /W4 /permissive- /EHsc)
+    # Where the Depth add-on runs its model, which of its results it keeps, the failures it can act out and the figures it
+    # keeps, which need no graphics card to check.
+    foreach(name depth_placement_tests depth_job_tests depth_fault_tests depth_stats_tests)
+        unishade_test(${name})
+        target_include_directories(${name} PRIVATE "${CMAKE_SOURCE_DIR}/addons")
+        target_compile_options(${name} PRIVATE /W4 /permissive- /EHsc)
+    endforeach()
 
     # miniz comes with Setup's other libraries.
     unishade_test(package_files_tests)
@@ -70,13 +70,11 @@ target_compile_options(version_tests PRIVATE -Wall -Wextra)
 unishade_test(releases_tests)
 target_compile_options(releases_tests PRIVATE -Wall -Wextra)
 
-unishade_test(depth_placement_tests)
-target_include_directories(depth_placement_tests PRIVATE "${CMAKE_SOURCE_DIR}/addons")
-target_compile_options(depth_placement_tests PRIVATE -Wall -Wextra)
-
-unishade_test(depth_job_tests)
-target_include_directories(depth_job_tests PRIVATE "${CMAKE_SOURCE_DIR}/addons")
-target_compile_options(depth_job_tests PRIVATE -Wall -Wextra)
+foreach(name depth_placement_tests depth_job_tests depth_fault_tests depth_stats_tests)
+    unishade_test(${name})
+    target_include_directories(${name} PRIVATE "${CMAKE_SOURCE_DIR}/addons")
+    target_compile_options(${name} PRIVATE -Wall -Wextra)
+endforeach()
 
 unishade_test(image_tests)
 target_link_libraries(image_tests PRIVATE unishade_libraries)
