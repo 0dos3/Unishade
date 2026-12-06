@@ -30,6 +30,11 @@ if(WIN32)
     # The test's names outside ASCII are UTF-8 in the source.
     target_compile_options(old_settings_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
 
+    # Where the Depth add-on runs its model, which needs no graphics card to check.
+    unishade_test(depth_placement_tests)
+    target_include_directories(depth_placement_tests PRIVATE "${CMAKE_SOURCE_DIR}/addons")
+    target_compile_options(depth_placement_tests PRIVATE /W4 /permissive- /EHsc)
+
     # miniz comes with Setup's other libraries.
     unishade_test(package_files_tests)
     target_compile_options(package_files_tests PRIVATE /W4 /permissive- /EHsc)
@@ -61,6 +66,10 @@ target_compile_options(version_tests PRIVATE -Wall -Wextra)
 
 unishade_test(releases_tests)
 target_compile_options(releases_tests PRIVATE -Wall -Wextra)
+
+unishade_test(depth_placement_tests)
+target_include_directories(depth_placement_tests PRIVATE "${CMAKE_SOURCE_DIR}/addons")
+target_compile_options(depth_placement_tests PRIVATE -Wall -Wextra)
 
 unishade_test(image_tests)
 target_link_libraries(image_tests PRIVATE unishade_libraries)
