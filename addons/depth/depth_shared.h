@@ -28,7 +28,24 @@ constexpr auto kStatisticsInterval = std::chrono::seconds(30);
 inline const UnishadeSetting kSettings[] = {
     { "Detail", "Detail", UNISHADE_SETTING_CHOICE, { 1 }, 0, 3, "Ultra\0High\0Medium\0Low\0",
       "Depth is estimated from a smaller picture. Lower is faster, and effects that use depth lose fine detail." },
+#ifdef _WIN32
+    // Only Windows can move the model, since Core ML on macOS picks its own hardware. Their order is depth::GpuChoice's.
+    { "ModelGpu", "Run the model on", UNISHADE_SETTING_CHOICE, { 0 }, 0, 2,
+      "Unishade's graphics card\0Another graphics card when it keeps up\0Another graphics card\0",
+      "Another graphics card, such as the one built into the processor, can estimate depth so the one that draws the game "
+      "has less to do. Its depth arrives a little later.",
+      "Second graphics card" },
+    { "ModelGpuWait", "Longest wait for depth", UNISHADE_SETTING_SLIDER, { 250 }, 50, 1000, nullptr,
+      "With \"when it keeps up\", the model goes back to Unishade's graphics card when depth takes longer than this from "
+      "frame to result on the other one.",
+      "Second graphics card", "ms" },
+#endif
 };
+
+#ifdef _WIN32
+constexpr int kModelGpuSetting = 1;
+constexpr int kModelGpuWaitSetting = 2;
+#endif
 
 // The longest side of the model's input for the frame's Detail setting.
 inline int LongestSide(const UnishadeFrame& frame)

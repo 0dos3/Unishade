@@ -4,8 +4,15 @@
 // and can take longer than a frame: frames that arrive meanwhile are skipped, and DEPTH keeps the last estimate.
 //
 // The files it needs are in its folder with it: depth-anything-v2-small.onnx, onnxruntime.dll and DirectML.dll.
+//
+// The model can also run on another graphics card, as depth_placement.h decides. Shrinking the frame and making DEPTH
+// stay on Unishade's card, which holds the frame and DEPTH, so only the model's input and output cross, a few
+// megabytes at most. They go through buffers in a heap both cards reach, which Direct3D 12 shares across adapters with
+// D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER, with a fence shared the same way. A copy queue on Unishade's card moves them
+// between those buffers and the textures Direct3D 11 shares, so neither card waits for the processor.
 
 #include "depth_model.h"
+#include "depth_placement.h"
 #include "depth_shared.h"
 #include <unishade_addon.h>
 
@@ -29,12 +36,17 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace
 {
 using Clock = std::chrono::steady_clock;
 
 using namespace depth;
+
+// How long an estimate on the other card may take before that card counts as having stopped. Automatic gives the model
+// back long before this; it is for a card that hangs without Direct3D saying it was removed.
+constexpr auto kOtherTimeout = std::chrono::seconds(5);
 
 constexpr wchar_t kModelFile[] = L"" DEPTH_MODEL_FILE;
 // The model's input and output go between the Direct3D 11 and 12 devices in textures, since only textures can be
@@ -175,6 +187,13 @@ std::wstring Wide(const char* text)
     return wide;
 }
 
+std::string Hex(HRESULT result)
+{
+    char text[16];
+    std::snprintf(text, sizeof(text), "0x%08X", static_cast<unsigned>(result));
+    return text;
+}
+
 std::string Narrow(const std::wstring& text)
 {
     const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -189,29 +208,50 @@ public:
     explicit Depth(const UnishadeHost& host);
     ~Depth();
     void Frame(const UnishadeFrame& frame);
+    void Ui(const UnishadeUi& ui);
 
 private:
     void Log(UnishadeLogLevel level, const char* format, ...);
+    void ListAdapters(IDXGIFactory4* factory, const LUID& unishade);
+    double Seconds() const;
     void CreateD3D12();
     void ReleaseD3D12();
     bool D3D12Removed() const;
-    winrt::com_ptr<ID3D12Resource> CreateD3D12Buffer(UINT64 size);
-    void Copy(ID3D12CommandQueue* queue, ID3D12Resource* texture, ID3D12Resource* buffer, bool toBuffer);
+    void CreateOther();
+    void CreateCrossBuffers(UINT64 inputSize, UINT64 outputSize);
+    void ReleaseOther();
+    bool OtherRemoved() const;
+    void CreateTimer(ID3D12Device* modelDevice, ID3D12CommandQueue* queue);
+    double ModelMs() const;
+    void RunHere(DepthModel& model, ID3D12Resource* inputTexture, ID3D12Resource* outputTexture, ID3D12Resource* inputBuffer,
+                 ID3D12Resource* outputBuffer);
+    void RunOnOther(DepthModel& model, ID3D12Resource* inputTexture, ID3D12Resource* outputTexture, ID3D12Resource* inputBuffer,
+                    ID3D12Resource* outputBuffer);
     void Worker();
     void Request(uint64_t value);
     void Dispatch(size_t shader, std::array<ID3D11ShaderResourceView*, 4> views, std::array<ID3D11UnorderedAccessView*, 5> targets, UINT x, UINT y);
     void Open(const UnishadeFrame& frame);
-    void Update(ID3D11Texture2D* source, uint64_t picture, int size);
+    void Update(ID3D11Texture2D* source, uint64_t picture, int size, GpuChoice choice, double limitMs);
+    void AbandonOther(const std::string& reason);
     void Resize(const D3D11_TEXTURE2D_DESC& frame, int size);
     void CreateSharedTexture(size_t count, bool half, UINT bind, winrt::com_ptr<ID3D11Texture2D>& texture, HANDLE& handle);
     void CreateShared();
     void ReleaseShared();
     void Publish();
     void LogState();
+    const char* ModelCard() const;
 
     const UnishadeHost& host;
     std::wstring directory;
+    const Clock::time_point startedAt = Clock::now();
     winrt::com_ptr<IDXGIAdapter1> adapter;
+
+    // Every graphics card the system lists, and the one the model moves to, which is empty without one. Read once at
+    // the start: a card that goes away makes the other device fail, which brings the model back.
+    std::vector<Adapter> adapters;
+    winrt::com_ptr<IDXGIAdapter1> otherAdapter;
+    std::string otherName;
+    Placement placement;
 
     // Direct3D 11, which Unishade's frames and DEPTH are opened on. Only the main thread uses it.
     winrt::com_ptr<ID3D11Device5> device;
@@ -261,6 +301,31 @@ private:
     winrt::com_ptr<ID3D12CommandAllocator> allocator;
     winrt::com_ptr<ID3D12GraphicsCommandList> list;
 
+    // The model's time on its graphics card, from timestamps around it, read once its run is done.
+    winrt::com_ptr<ID3D12QueryHeap> timerHeap;
+    winrt::com_ptr<ID3D12Resource> timerReadback;
+    UINT64 timerFrequency = 0;
+
+    // While the model runs on the other card: its device, the copy queue on Unishade's card that moves the model's input
+    // and output, the fence both cards share, and the buffers in a heap both reach. remote* are on the other card.
+    winrt::com_ptr<ID3D12Device> remote;
+    winrt::com_ptr<ID3D12CommandAllocator> remoteAllocator;
+    winrt::com_ptr<ID3D12GraphicsCommandList> remoteList;
+    winrt::com_ptr<ID3D12Fence> remoteFence;
+    winrt::com_ptr<ID3D12CommandQueue> bridgeQueue;
+    winrt::com_ptr<ID3D12CommandAllocator> bridgeAllocator;
+    winrt::com_ptr<ID3D12GraphicsCommandList> bridgeList;
+    winrt::com_ptr<ID3D12Fence> crossFence;
+    uint64_t crossValue = 0;
+    winrt::com_ptr<ID3D12Heap> crossHeap;
+    winrt::com_ptr<ID3D12Resource> crossInput;
+    winrt::com_ptr<ID3D12Resource> crossOutput;
+    winrt::com_ptr<ID3D12Heap> remoteHeap;
+    winrt::com_ptr<ID3D12Resource> remoteInput;
+    winrt::com_ptr<ID3D12Resource> remoteOutput;
+    UINT64 inputBytes = 0;
+    UINT64 outputBytes = 0;
+
     // The worker owns the model and the Direct3D 12 side. While busy is set it reads the fields below and writes the
     // model's size and types, and the main thread only touches them while it is clear.
     std::thread worker;
@@ -270,6 +335,12 @@ private:
     std::atomic<bool> done = false;
     std::atomic<bool> failed = false;
     std::string failure;
+    // Whether the model is to run on the other card, which the worker builds it for along with its size, and whether
+    // it does. A failure there is not the add-on's: the model comes back to Unishade's card.
+    bool requestOther = false;
+    std::atomic<bool> runsOnOther = false;
+    std::atomic<bool> otherFailed = false;
+    std::string otherFailure;
     // The fence value the input is ready at, or 0 to only build the model for width and height.
     uint64_t inputValue = 0;
     // Goes up whenever the shared textures are made again, with their handles.
@@ -280,12 +351,23 @@ private:
     int modelHeight = 0;
     bool halfInput = false;
     bool halfOutput = false;
+    // The types the shared textures were made for, which a model built again has to match.
+    bool sharedHalfInput = false;
+    bool sharedHalfOutput = false;
 
     // For the log line every half minute.
     Clock::time_point statisticsSince = Clock::now();
     unsigned estimates = 0;
     double observedMs = 0;
     double submitMs = 0;
+    double modelMs = 0;
+    unsigned timedEstimates = 0;
+
+    // For the controls: averages since the model last moved.
+    double latencyAverage = 0;
+    double modelAverage = 0;
+    unsigned latencyCount = 0;
+    unsigned modelCount = 0;
 };
 
 void Depth::Log(UnishadeLogLevel level, const char* format, ...)
@@ -308,6 +390,7 @@ Depth::Depth(const UnishadeHost& unishade) : host(unishade), directory(Wide(unis
     std::memcpy(&luid, host.adapter, sizeof(luid));
     if (FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.put()))))
         throw std::runtime_error("Direct3D does not know the graphics card Unishade draws with.");
+    ListAdapters(factory.get(), luid);
 
     winrt::com_ptr<ID3D11Device> created;
     winrt::com_ptr<ID3D11DeviceContext> createdContext;
@@ -342,10 +425,67 @@ Depth::~Depth()
         SetEvent(request);
         worker.join();
     }
+    ReleaseOther();
     ReleaseD3D12();
     for (HANDLE handle : { inputHandle, outputHandle, request })
         if (handle)
             CloseHandle(handle);
+}
+
+// Lists the graphics cards and picks the one the model can move to. A card can run the model when Direct3D 12 can make
+// a device on it, which D3D12CreateDevice checks without making one.
+void Depth::ListAdapters(IDXGIFactory4* factory, const LUID& unishade)
+{
+    std::vector<winrt::com_ptr<IDXGIAdapter1>> found;
+    for (UINT i = 0;; ++i)
+    {
+        winrt::com_ptr<IDXGIAdapter1> candidate;
+        if (factory->EnumAdapters1(i, candidate.put()) == DXGI_ERROR_NOT_FOUND)
+            break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(candidate->GetDesc1(&desc)))
+            continue;
+        Adapter listed;
+        listed.name = Narrow(desc.Description);
+        listed.dedicatedMemory = desc.DedicatedVideoMemory;
+        listed.unishade = desc.AdapterLuid.LowPart == unishade.LowPart && desc.AdapterLuid.HighPart == unishade.HighPart;
+        listed.software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+        listed.usable = !listed.software && SUCCEEDED(D3D12CreateDevice(candidate.get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr));
+        Log(UNISHADE_LOG_INFO, "Graphics card: %s, %llu MB of its own%s%s%s.", listed.name.c_str(),
+            static_cast<unsigned long long>(listed.dedicatedMemory >> 20), listed.unishade ? ", Unishade draws with it" : "",
+            listed.software ? ", software" : "", listed.usable ? "" : ", no Direct3D 12");
+        adapters.push_back(listed);
+        found.push_back(candidate);
+    }
+    std::string reason;
+    const int other = PickOther(adapters, reason);
+    // For depth_check on a computer with one graphics card: the same card stands in for the other one. Direct3D 12 makes
+    // one device per card, so this runs every copy, fence and heap of the path between two cards, if not its speed.
+    char same[2] = "";
+    if (other < 0 && GetEnvironmentVariableA("UNISHADE_DEPTH_SAME_CARD", same, sizeof(same)) == 1 && same[0] == '1')
+    {
+        otherAdapter = adapter;
+        otherName = "Unishade's graphics card as the other one";
+        Log(UNISHADE_LOG_INFO, "UNISHADE_DEPTH_SAME_CARD is set, so the model's other card is Unishade's.");
+        return;
+    }
+    if (other < 0)
+    {
+        placement.SetUnavailable(reason);
+        return;
+    }
+    otherAdapter = found[other];
+    otherName = adapters[other].name;
+}
+
+double Depth::Seconds() const
+{
+    return std::chrono::duration<double>(Clock::now() - startedAt).count();
+}
+
+const char* Depth::ModelCard() const
+{
+    return runsOnOther ? otherName.c_str() : "Unishade's graphics card";
 }
 
 // Makes the device the model runs on, the fence shared with the Direct3D 11 device, and what copies the model's input
@@ -361,9 +501,12 @@ void Depth::CreateD3D12()
     winrt::check_hresult(list->Close());
 }
 
-// Releases what CreateD3D12 made. Release the model and anything made on the device before this.
+// Releases what CreateD3D12 made. Release the model, anything made on the device and the other card's side before
+// this.
 void Depth::ReleaseD3D12()
 {
+    timerReadback = nullptr;
+    timerHeap = nullptr;
     list = nullptr;
     allocator = nullptr;
     d3d12Fence = nullptr;
@@ -379,9 +522,8 @@ bool Depth::D3D12Removed() const
     return d3d12 && FAILED(d3d12->GetDeviceRemovedReason());
 }
 
-winrt::com_ptr<ID3D12Resource> Depth::CreateD3D12Buffer(UINT64 bytes)
+D3D12_RESOURCE_DESC BufferDesc(UINT64 bytes, D3D12_RESOURCE_FLAGS flags)
 {
-    const D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = bytes;
@@ -390,21 +532,42 @@ winrt::com_ptr<ID3D12Resource> Depth::CreateD3D12Buffer(UINT64 bytes)
     desc.MipLevels = 1;
     desc.SampleDesc = { 1, 0 };
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    desc.Flags = flags;
+    return desc;
+}
+
+winrt::com_ptr<ID3D12Resource> CreateD3D12Buffer(ID3D12Device* device, UINT64 bytes)
+{
+    const D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
+    const D3D12_RESOURCE_DESC desc = BufferDesc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     winrt::com_ptr<ID3D12Resource> buffer;
-    winrt::check_hresult(d3d12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(buffer.put())));
+    winrt::check_hresult(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(buffer.put())));
     return buffer;
 }
 
-// Copies the values of a shared texture into a buffer, packed, or back.
-void Depth::Copy(ID3D12CommandQueue* queue, ID3D12Resource* texture, ID3D12Resource* buffer, bool toBuffer)
+void CreateLists(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, winrt::com_ptr<ID3D12CommandAllocator>& allocator,
+                 winrt::com_ptr<ID3D12GraphicsCommandList>& list)
+{
+    winrt::check_hresult(device->CreateCommandAllocator(type, IID_PPV_ARGS(allocator.put())));
+    winrt::check_hresult(device->CreateCommandList(0, type, allocator.get(), nullptr, IID_PPV_ARGS(list.put())));
+    winrt::check_hresult(list->Close());
+}
+
+void Execute(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list)
+{
+    winrt::check_hresult(list->Close());
+    ID3D12CommandList* lists[] = { list };
+    queue->ExecuteCommandLists(1, lists);
+}
+
+// Records a copy of the values of a shared texture into a buffer, packed, or back.
+void RecordCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, ID3D12Resource* buffer, bool toBuffer)
 {
     const D3D12_RESOURCE_DESC desc = texture->GetDesc();
     D3D12_TEXTURE_COPY_LOCATION textureLocation{ texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
     textureLocation.SubresourceIndex = 0;
     D3D12_TEXTURE_COPY_LOCATION bufferLocation{ buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
     bufferLocation.PlacedFootprint = { 0, { desc.Format, static_cast<UINT>(desc.Width), desc.Height, 1, kRowBytes } };
-    winrt::check_hresult(list->Reset(allocator.get(), nullptr));
     if (toBuffer)
         list->CopyTextureRegion(&bufferLocation, 0, 0, 0, &textureLocation, nullptr);
     else
@@ -415,9 +578,211 @@ void Depth::Copy(ID3D12CommandQueue* queue, ID3D12Resource* texture, ID3D12Resou
         barrier.Transition = { texture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON };
         list->ResourceBarrier(1, &barrier);
     }
-    winrt::check_hresult(list->Close());
-    ID3D12CommandList* lists[] = { list.get() };
-    queue->ExecuteCommandLists(1, lists);
+}
+
+// Waits up to a second for what a queue has, before what it uses is released. A hung card is not waited for longer.
+void WaitIdle(ID3D12Device* device, ID3D12CommandQueue* queue)
+{
+    winrt::com_ptr<ID3D12Fence> idle;
+    if (!device || !queue || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(idle.put()))) || FAILED(queue->Signal(idle.get(), 1)))
+        return;
+    if (idle->GetCompletedValue() >= 1)
+        return;
+    if (const HANDLE finished = CreateEventW(nullptr, FALSE, FALSE, nullptr))
+    {
+        if (SUCCEEDED(idle->SetEventOnCompletion(1, finished)))
+            WaitForSingleObject(finished, 1000);
+        CloseHandle(finished);
+    }
+}
+
+// Makes the other card's device and what links it to Unishade's: a copy queue there, and a fence both share. Runs on
+// the worker thread.
+void Depth::CreateOther()
+{
+    if (!otherAdapter)
+        throw std::runtime_error("There is no other graphics card.");
+    if (FAILED(D3D12CreateDevice(otherAdapter.get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(remote.put()))))
+        throw std::runtime_error("DirectX 12 is unavailable on " + otherName + ".");
+    CreateLists(remote.get(), D3D12_COMMAND_LIST_TYPE_DIRECT, remoteAllocator, remoteList);
+    const D3D12_COMMAND_QUEUE_DESC copy{ D3D12_COMMAND_LIST_TYPE_COPY };
+    winrt::check_hresult(d3d12->CreateCommandQueue(&copy, IID_PPV_ARGS(bridgeQueue.put())));
+    CreateLists(d3d12.get(), D3D12_COMMAND_LIST_TYPE_COPY, bridgeAllocator, bridgeList);
+    if (FAILED(d3d12->CreateFence(0, D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER, IID_PPV_ARGS(crossFence.put()))))
+        throw std::runtime_error("The graphics cards cannot share a fence.");
+    HANDLE handle = nullptr;
+    winrt::check_hresult(d3d12->CreateSharedHandle(crossFence.get(), nullptr, GENERIC_ALL, nullptr, &handle));
+    const HRESULT opened = remote->OpenSharedHandle(handle, IID_PPV_ARGS(remoteFence.put()));
+    CloseHandle(handle);
+    if (FAILED(opened))
+        throw std::runtime_error(otherName + " cannot share a fence with Unishade's graphics card.");
+    crossValue = 0;
+}
+
+// The buffers the model's input and output cross in, one heap on Unishade's card that the other card opens. Buffers
+// rather than textures, since every Direct3D 12 card shares buffers across adapters and only some share textures.
+void Depth::CreateCrossBuffers(UINT64 inputSize, UINT64 outputSize)
+{
+    crossInput = crossOutput = remoteInput = remoteOutput = nullptr;
+    crossHeap = remoteHeap = nullptr;
+    constexpr UINT64 align = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    const UINT64 outputOffset = (inputSize + align - 1) / align * align;
+    D3D12_HEAP_DESC heap{};
+    heap.SizeInBytes = outputOffset + (outputSize + align - 1) / align * align;
+    heap.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap.Alignment = align;
+    heap.Flags = D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER;
+    if (const HRESULT created = d3d12->CreateHeap(&heap, IID_PPV_ARGS(crossHeap.put())); FAILED(created))
+        throw std::runtime_error("Unishade's graphics card cannot share memory with another one (" + Hex(created) + ").");
+    HANDLE handle = nullptr;
+    winrt::check_hresult(d3d12->CreateSharedHandle(crossHeap.get(), nullptr, GENERIC_ALL, nullptr, &handle));
+    const HRESULT opened = remote->OpenSharedHandle(handle, IID_PPV_ARGS(remoteHeap.put()));
+    CloseHandle(handle);
+    if (FAILED(opened))
+        throw std::runtime_error(otherName + " cannot open memory shared by Unishade's graphics card.");
+    const D3D12_RESOURCE_DESC inputDesc = BufferDesc(inputSize, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    const D3D12_RESOURCE_DESC outputDesc = BufferDesc(outputSize, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    winrt::check_hresult(d3d12->CreatePlacedResource(crossHeap.get(), 0, &inputDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(crossInput.put())));
+    winrt::check_hresult(
+        d3d12->CreatePlacedResource(crossHeap.get(), outputOffset, &outputDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(crossOutput.put())));
+    winrt::check_hresult(
+        remote->CreatePlacedResource(remoteHeap.get(), 0, &inputDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(remoteInput.put())));
+    winrt::check_hresult(
+        remote->CreatePlacedResource(remoteHeap.get(), outputOffset, &outputDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(remoteOutput.put())));
+    inputBytes = inputSize;
+    outputBytes = outputSize;
+}
+
+// Releases what CreateOther and CreateCrossBuffers made, once the model is gone. A run the other card never finished
+// would leave the copy queue waiting for the shared fence, so the fence is set past every value first.
+void Depth::ReleaseOther()
+{
+    if (crossFence)
+        crossFence->Signal(UINT64_MAX);
+    WaitIdle(d3d12.get(), bridgeQueue.get());
+    crossInput = crossOutput = remoteInput = remoteOutput = nullptr;
+    crossHeap = remoteHeap = nullptr;
+    bridgeList = nullptr;
+    bridgeAllocator = nullptr;
+    bridgeQueue = nullptr;
+    remoteFence = nullptr;
+    crossFence = nullptr;
+    remoteList = nullptr;
+    remoteAllocator = nullptr;
+    remote = nullptr;
+    inputBytes = outputBytes = 0;
+}
+
+// Call from the worker, or from the main thread while the worker is idle.
+bool Depth::OtherRemoved() const
+{
+    return remote && FAILED(remote->GetDeviceRemovedReason());
+}
+
+// Timestamps on the queue the model runs on, around the model.
+void Depth::CreateTimer(ID3D12Device* modelDevice, ID3D12CommandQueue* queue)
+{
+    timerHeap = nullptr;
+    timerReadback = nullptr;
+    timerFrequency = 0;
+    D3D12_QUERY_HEAP_DESC queries{};
+    queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    queries.Count = 2;
+    const D3D12_HEAP_PROPERTIES readback{ D3D12_HEAP_TYPE_READBACK };
+    const D3D12_RESOURCE_DESC desc = BufferDesc(2 * sizeof(UINT64), D3D12_RESOURCE_FLAG_NONE);
+    // Timing is only for the controls and the log, so depth runs without it.
+    if (FAILED(queue->GetTimestampFrequency(&timerFrequency)) || FAILED(modelDevice->CreateQueryHeap(&queries, IID_PPV_ARGS(timerHeap.put()))) ||
+        FAILED(modelDevice->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(timerReadback.put()))))
+    {
+        timerHeap = nullptr;
+        timerReadback = nullptr;
+        timerFrequency = 0;
+    }
+}
+
+// The model's time on its card in the last run, or a negative number when it is not known. Call while the worker is
+// idle.
+double Depth::ModelMs() const
+{
+    if (!timerReadback || !timerFrequency)
+        return -1;
+    void* data = nullptr;
+    const D3D12_RANGE range{ 0, 2 * sizeof(UINT64) };
+    if (FAILED(timerReadback->Map(0, &range, &data)))
+        return -1;
+    UINT64 ticks[2];
+    std::memcpy(ticks, data, sizeof(ticks));
+    const D3D12_RANGE written{ 0, 0 };
+    timerReadback->Unmap(0, &written);
+    return ticks[1] > ticks[0] ? static_cast<double>(ticks[1] - ticks[0]) * 1000.0 / static_cast<double>(timerFrequency) : -1;
+}
+
+// Runs the model on Unishade's card, behind the input on the same queue. Returns before the graphics card is done.
+void Depth::RunHere(DepthModel& model, ID3D12Resource* inputTexture, ID3D12Resource* outputTexture, ID3D12Resource* inputBuffer,
+                    ID3D12Resource* outputBuffer)
+{
+    ID3D12CommandQueue* queue = model.Queue();
+    winrt::check_hresult(queue->Wait(d3d12Fence.get(), inputValue));
+    winrt::check_hresult(allocator->Reset());
+    winrt::check_hresult(list->Reset(allocator.get(), nullptr));
+    RecordCopy(list.get(), inputTexture, inputBuffer, true);
+    if (timerHeap)
+        list->EndQuery(timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    Execute(queue, list.get());
+    model.Run();
+    winrt::check_hresult(list->Reset(allocator.get(), nullptr));
+    if (timerHeap)
+    {
+        list->EndQuery(timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        list->ResolveQueryData(timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, timerReadback.get(), 0);
+    }
+    RecordCopy(list.get(), outputTexture, outputBuffer, false);
+    Execute(queue, list.get());
+    winrt::check_hresult(queue->Signal(d3d12Fence.get(), inputValue + 1));
+}
+
+// Runs the model on the other card. Unishade's copy queue puts the input in the shared heap once Direct3D 11 made it;
+// the other card copies it into its own memory, runs the model and puts the output back in the heap; the copy queue
+// moves it to the texture Direct3D 11 reads and signals the fence Direct3D 11 waits for. Each step waits for the one
+// before on the graphics cards, so this returns at once.
+void Depth::RunOnOther(DepthModel& model, ID3D12Resource* inputTexture, ID3D12Resource* outputTexture, ID3D12Resource* inputBuffer,
+                       ID3D12Resource* outputBuffer)
+{
+    const uint64_t inputCrossed = ++crossValue;
+    const uint64_t outputCrossed = ++crossValue;
+
+    winrt::check_hresult(bridgeQueue->Wait(d3d12Fence.get(), inputValue));
+    winrt::check_hresult(bridgeAllocator->Reset());
+    winrt::check_hresult(bridgeList->Reset(bridgeAllocator.get(), nullptr));
+    RecordCopy(bridgeList.get(), inputTexture, crossInput.get(), true);
+    Execute(bridgeQueue.get(), bridgeList.get());
+    winrt::check_hresult(bridgeQueue->Signal(crossFence.get(), inputCrossed));
+
+    ID3D12CommandQueue* queue = model.Queue();
+    winrt::check_hresult(queue->Wait(remoteFence.get(), inputCrossed));
+    winrt::check_hresult(remoteAllocator->Reset());
+    winrt::check_hresult(remoteList->Reset(remoteAllocator.get(), nullptr));
+    remoteList->CopyBufferRegion(inputBuffer, 0, remoteInput.get(), 0, inputBytes);
+    if (timerHeap)
+        remoteList->EndQuery(timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    Execute(queue, remoteList.get());
+    model.Run();
+    winrt::check_hresult(remoteList->Reset(remoteAllocator.get(), nullptr));
+    if (timerHeap)
+    {
+        remoteList->EndQuery(timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        remoteList->ResolveQueryData(timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, timerReadback.get(), 0);
+    }
+    remoteList->CopyBufferRegion(remoteOutput.get(), 0, outputBuffer, 0, outputBytes);
+    Execute(queue, remoteList.get());
+    winrt::check_hresult(queue->Signal(remoteFence.get(), outputCrossed));
+
+    winrt::check_hresult(bridgeQueue->Wait(crossFence.get(), outputCrossed));
+    winrt::check_hresult(bridgeList->Reset(bridgeAllocator.get(), nullptr));
+    RecordCopy(bridgeList.get(), outputTexture, crossOutput.get(), false);
+    Execute(bridgeQueue.get(), bridgeList.get());
+    winrt::check_hresult(bridgeQueue->Signal(d3d12Fence.get(), inputValue + 1));
 }
 
 void Depth::Worker()
@@ -426,12 +791,25 @@ void Depth::Worker()
     // Declared last, so it goes first.
     std::unique_ptr<DepthModel> model;
     int loadedWidth = 0, loadedHeight = 0;
+    bool loadedOther = false;
     unsigned boundVersion = 0;
+    // The model and its buffers are on the card it runs on, so they go before that card's device.
+    const auto releaseModel = [&] {
+        if (model)
+            WaitIdle(loadedOther ? remote.get() : d3d12.get(), model->Queue());
+        model.reset();
+        inputBuffer = outputBuffer = nullptr;
+        loadedWidth = loadedHeight = 0;
+        boundVersion = 0;
+    };
     for (;;)
     {
         WaitForSingleObject(request, INFINITE);
         if (stopping)
         {
+            // A run the other card never finishes would hold the copy queue, and with it the wait below.
+            if (crossFence)
+                crossFence->Signal(UINT64_MAX);
             // The last run may still be on the graphics card. Its input never comes when the Direct3D 11 device was
             // lost, so the wait is short.
             if (inputValue && d3d12Fence && d3d12Fence->GetCompletedValue() < inputValue + 1)
@@ -443,6 +821,22 @@ void Depth::Worker()
                 }
             return;
         }
+        // A removed device doesn't stop depth. Update notices it and asks for a new one. Neither does a failure on the
+        // other card, which sends the model back to Unishade's.
+        const auto fail = [&](const std::string& text) {
+            if (D3D12Removed())
+                Log(UNISHADE_LOG_INFO, "A run failed on a removed Direct3D 12 device: %s", text.c_str());
+            else if (requestOther || loadedOther)
+            {
+                otherFailure = text;
+                otherFailed = true;
+            }
+            else
+            {
+                failure = text;
+                failed = true;
+            }
+        };
         try
         {
             const auto started = Clock::now();
@@ -451,69 +845,75 @@ void Depth::Worker()
             if (!inputValue && d3d12 && (!list || D3D12Removed()))
             {
                 Log(UNISHADE_LOG_INFO, "Releasing the Direct3D 12 device: removed_reason=0x%08X.", static_cast<unsigned>(d3d12->GetDeviceRemovedReason()));
-                model.reset();
-                inputTexture = outputTexture = inputBuffer = outputBuffer = nullptr;
-                loadedWidth = loadedHeight = 0;
+                releaseModel();
+                inputTexture = outputTexture = nullptr;
+                ReleaseOther();
                 ReleaseD3D12();
             }
             if (!d3d12)
                 CreateD3D12();
-            if (width != loadedWidth || height != loadedHeight)
+            // Moving to Unishade's card, or away from another card that failed or was removed: the shared fence is set
+            // past every value before the model goes, so nothing still waits for the other card.
+            if (!inputValue && remote && (!requestOther || OtherRemoved()))
             {
-                model.reset();
-                boundVersion = 0;
+                if (crossFence)
+                    crossFence->Signal(UINT64_MAX);
+                if (loadedOther)
+                    releaseModel();
+                ReleaseOther();
+            }
+            if (!inputValue && requestOther && !remote)
+                CreateOther();
+            if (width != loadedWidth || height != loadedHeight || requestOther != loadedOther)
+            {
+                releaseModel();
+                loadedOther = requestOther;
+                runsOnOther = loadedOther;
+                ID3D12Device* modelDevice = loadedOther ? remote.get() : d3d12.get();
                 model = std::make_unique<DepthModel>();
-                model->Load(directory, kModelFile, width, height, d3d12.get());
+                model->Load(directory, kModelFile, width, height, modelDevice);
+                CreateTimer(modelDevice, model->Queue());
                 loadedWidth = modelWidth = width;
                 loadedHeight = modelHeight = height;
                 halfInput = model->HalfInput();
                 halfOutput = model->HalfOutput();
-                Log(UNISHADE_LOG_INFO, "Model loaded: input=%dx%d, half_input=%d, half_output=%d.", width, height, halfInput, halfOutput);
+                Log(UNISHADE_LOG_INFO, "Model loaded on %s: input=%dx%d, half_input=%d, half_output=%d.", ModelCard(), width, height, halfInput,
+                    halfOutput);
             }
             if (inputValue)
             {
                 if (boundVersion != version)
                 {
+                    inputTexture = outputTexture = inputBuffer = outputBuffer = nullptr;
                     winrt::check_hresult(d3d12->OpenSharedHandle(inputHandle, IID_PPV_ARGS(inputTexture.put())));
                     winrt::check_hresult(d3d12->OpenSharedHandle(outputHandle, IID_PPV_ARGS(outputTexture.put())));
-                    inputBuffer = CreateD3D12Buffer(inputTexture->GetDesc().Height * kRowBytes);
-                    outputBuffer = CreateD3D12Buffer(outputTexture->GetDesc().Height * kRowBytes);
+                    const UINT64 inputSize = inputTexture->GetDesc().Height * kRowBytes;
+                    const UINT64 outputSize = outputTexture->GetDesc().Height * kRowBytes;
+                    ID3D12Device* modelDevice = loadedOther ? remote.get() : d3d12.get();
+                    inputBuffer = CreateD3D12Buffer(modelDevice, inputSize);
+                    outputBuffer = CreateD3D12Buffer(modelDevice, outputSize);
+                    if (loadedOther)
+                        CreateCrossBuffers(inputSize, outputSize);
                     model->Bind(inputBuffer.get(), outputBuffer.get());
                     boundVersion = version;
                 }
                 // Returns before the graphics card is done. The main thread waits for the fence.
-                ID3D12CommandQueue* queue = model->Queue();
-                winrt::check_hresult(queue->Wait(d3d12Fence.get(), inputValue));
-                winrt::check_hresult(allocator->Reset());
-                Copy(queue, inputTexture.get(), inputBuffer.get(), true);
-                model->Run();
-                Copy(queue, outputTexture.get(), outputBuffer.get(), false);
-                winrt::check_hresult(queue->Signal(d3d12Fence.get(), inputValue + 1));
+                if (loadedOther)
+                    RunOnOther(*model, inputTexture.get(), outputTexture.get(), inputBuffer.get(), outputBuffer.get());
+                else
+                    RunHere(*model, inputTexture.get(), outputTexture.get(), inputBuffer.get(), outputBuffer.get());
             }
             workerMs = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
         }
-        // A removed device doesn't stop depth. Update notices it and asks for a new one.
         catch (const std::exception& e)
         {
-            if (D3D12Removed())
-                Log(UNISHADE_LOG_INFO, "A run failed on a removed Direct3D 12 device: %s", e.what());
-            else
-            {
-                failure = e.what();
-                failed = true;
-            }
+            fail(e.what());
         }
         catch (const winrt::hresult_error& e)
         {
-            if (D3D12Removed())
-                Log(UNISHADE_LOG_INFO, "A run failed on a removed Direct3D 12 device: 0x%08X", static_cast<unsigned>(e.code()));
-            else
-            {
-                char text[64];
-                std::snprintf(text, sizeof(text), " (0x%08X)", static_cast<unsigned>(e.code()));
-                failure = winrt::to_string(e.message()) + text;
-                failed = true;
-            }
+            char text[64];
+            std::snprintf(text, sizeof(text), " (0x%08X)", static_cast<unsigned>(e.code()));
+            fail(winrt::to_string(e.message()) + text);
         }
         done = true;
     }
@@ -617,6 +1017,8 @@ void Depth::CreateShared()
     const size_t pixels = static_cast<size_t>(width) * height;
     CreateSharedTexture(3 * pixels, halfInput, D3D11_BIND_UNORDERED_ACCESS, input, inputHandle);
     CreateSharedTexture(pixels, halfOutput, D3D11_BIND_SHADER_RESOURCE, output, outputHandle);
+    sharedHalfInput = halfInput;
+    sharedHalfOutput = halfOutput;
     ++version;
     winrt::check_hresult(device->CreateUnorderedAccessView(input.get(), nullptr, inputTarget.put()));
     winrt::check_hresult(device->CreateShaderResourceView(output.get(), nullptr, outputView.put()));
@@ -718,14 +1120,28 @@ void Depth::Frame(const UnishadeFrame& frame)
         const float farPlane[4] = { 1, 1, 1, 1 };
         context->ClearUnorderedAccessViewFloat(depthTarget.get(), farPlane);
     }
-    Update(color.get(), frame.picture, LongestSide(frame));
+    const auto choice = static_cast<GpuChoice>(std::clamp(static_cast<int>(frame.settings[kModelGpuSetting][0]), 0, 2));
+    Update(color.get(), frame.picture, LongestSide(frame), choice, frame.settings[kModelGpuWaitSetting][0]);
     winrt::check_hresult(context->Signal(hostFence.get(), frame.signal));
     context->Flush();
 }
 
+// Gives up on the other card's run or its setting up, without publishing anything, and keeps the model off that card
+// for a while. The worker sets the shared fence past every value when it next builds the model, which frees the copy
+// queue if it still waits for the other card.
+void Depth::AbandonOther(const std::string& reason)
+{
+    done = false;
+    busy = false;
+    otherFailed = false;
+    lastInput.reset();
+    placement.Fail(reason, Seconds());
+    Log(UNISHADE_LOG_WARNING, "%s Depth runs on Unishade's graphics card for now.", reason.c_str());
+}
+
 // Estimates depth for the frame on the worker and publishes the newest result to DEPTH. Frames that arrive while an
 // estimate is in progress are skipped. The same picture again still publishes a completed result.
-void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest)
+void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuChoice choice, double limitMs)
 {
     if (busy)
     {
@@ -738,29 +1154,52 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest)
             return;
         if (failed)
             throw std::runtime_error(failure);
+        if (otherFailed)
+            AbandonOther(otherName + " failed: " + otherFailure);
         // GetCompletedValue returns UINT64_MAX on a removed device.
-        if (inputValue && d3d12Fence->GetCompletedValue() < inputValue + 1)
-            return;
-        done = false;
-        busy = false;
-        // Nothing is left to publish to after the device was lost.
-        if (inputValue && input && !D3D12Removed())
+        else if (inputValue && d3d12Fence->GetCompletedValue() < inputValue + 1)
         {
-            Publish();
-            ++estimates;
-            observedMs += std::chrono::duration<double, std::milli>(Clock::now() - requestedAt).count();
-            submitMs += workerMs.load();
+            if (!runsOnOther)
+                return;
+            if (OtherRemoved())
+                AbandonOther(otherName + " stopped working, such as when its driver restarts.");
+            else if (Clock::now() - requestedAt >= kOtherTimeout)
+                AbandonOther(otherName + " took longer than " + std::to_string(kOtherTimeout.count()) + " seconds to estimate depth.");
+            else
+                return;
+        }
+        else
+        {
+            done = false;
+            busy = false;
+            // Nothing is left to publish to after the device was lost.
+            if (inputValue && input && !D3D12Removed())
+            {
+                Publish();
+                const double latency = std::chrono::duration<double, std::milli>(Clock::now() - requestedAt).count();
+                ++estimates;
+                observedMs += latency;
+                submitMs += workerMs.load();
+                placement.Observe(latency);
+                latencyAverage = latencyCount++ ? latencyAverage + (latency - latencyAverage) * Placement::kSmoothing : latency;
+                if (const double gpu = ModelMs(); gpu >= 0)
+                {
+                    modelMs += gpu;
+                    ++timedEstimates;
+                    modelAverage = modelCount++ ? modelAverage + (gpu - modelAverage) * Placement::kSmoothing : gpu;
+                }
+            }
         }
     }
     if (Clock::now() - statisticsSince >= kStatisticsInterval)
     {
         if (estimates)
-            Log(UNISHADE_LOG_INFO, "%u estimates in %lld s, %.1f ms each from frame to result, %.1f ms to submit.", estimates,
-                static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - statisticsSince).count()), observedMs / estimates,
-                submitMs / estimates);
+            Log(UNISHADE_LOG_INFO, "%u estimates in %lld s on %s, %.1f ms each from frame to result, %.1f ms to submit, %.1f ms for the model.",
+                estimates, static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - statisticsSince).count()), ModelCard(),
+                observedMs / estimates, submitMs / estimates, timedEstimates ? modelMs / timedEstimates : 0.0);
         statisticsSince = Clock::now();
-        estimates = 0;
-        observedMs = submitMs = 0;
+        estimates = timedEstimates = 0;
+        observedMs = submitMs = modelMs = 0;
     }
 
     // The shared textures and fence belong to the removed device. Asking for the model again makes the worker create a
@@ -770,6 +1209,19 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest)
         ReleaseShared();
         fence = nullptr;
         modelWidth = modelHeight = 0;
+    }
+
+    // Only between runs, so a run never has its model moved under it. Building the model again keeps DEPTH as it is
+    // meanwhile, so moving it does not flash.
+    const bool other = placement.Decide(choice, limitMs, otherAdapter != nullptr, Seconds()) == Where::Other;
+    if (other != requestOther)
+    {
+        Log(UNISHADE_LOG_INFO, "The model moves to %s%s%s", other ? otherName.c_str() : "Unishade's graphics card",
+            placement.Reason().empty() ? "." : ": ", placement.Reason().c_str());
+        requestOther = other;
+        modelWidth = modelHeight = 0;
+        lastInput.reset();
+        latencyCount = modelCount = 0;
     }
 
     D3D11_TEXTURE2D_DESC desc{};
@@ -784,6 +1236,8 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest)
         Request(0);
         return;
     }
+    if (input && (halfInput != sharedHalfInput || halfOutput != sharedHalfOutput))
+        ReleaseShared();
     if (!input)
         CreateShared();
 
@@ -793,6 +1247,39 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest)
     winrt::check_hresult(context->Signal(fence.get(), fenceValue - 1));
     Request(fenceValue - 1);
     lastInput = picture;
+}
+
+// What the controls under Depth's settings say: the graphics cards, where the model runs and why, and how long depth
+// takes.
+void Depth::Ui(const UnishadeUi& ui)
+{
+    ui.heading(&ui, "Graphics cards");
+    for (const Adapter& listed : adapters)
+    {
+        const char* role = listed.unishade              ? "Unishade draws with it."
+                           : listed.software            ? "Drawn by the processor, so the model does not run on it."
+                           : !listed.usable             ? "It has no DirectX 12, so the model cannot run on it."
+                           : listed.name == otherName ? "The model can run on it."
+                                                        : "Another card has more memory of its own, so the model runs there instead.";
+        const std::string line = listed.name + ": " + role;
+        ui.text(&ui, line.c_str());
+    }
+    const std::string where = requestOther != runsOnOther
+                                  ? "The model is moving to " + (requestOther ? otherName : std::string("Unishade's graphics card")) + "."
+                                  : std::string("The model runs on ") + ModelCard() + ".";
+    ui.text(&ui, where.c_str());
+    if (!placement.Reason().empty())
+        ui.text(&ui, placement.Reason().c_str());
+    if (latencyCount)
+    {
+        char line[160];
+        if (modelCount)
+            std::snprintf(line, sizeof(line), "Depth takes %.0f ms from frame to result, of which the model takes %.1f ms on its graphics card.",
+                          latencyAverage, modelAverage);
+        else
+            std::snprintf(line, sizeof(line), "Depth takes %.0f ms from frame to result.", latencyAverage);
+        ui.text(&ui, line);
+    }
 }
 
 void Fill(char* error, size_t errorSize, const std::string& message)
@@ -841,6 +1328,11 @@ void Destroy(void* addon)
     delete static_cast<Depth*>(addon);
 }
 
+void RunUi(void* addon, const UnishadeUi* ui)
+{
+    static_cast<Depth*>(addon)->Ui(*ui);
+}
+
 const UnishadeAddon kAddon = {
     sizeof(UnishadeAddon),
     UNISHADE_API_VERSION,
@@ -851,6 +1343,9 @@ const UnishadeAddon kAddon = {
     Create,
     Destroy,
     RunFrame,
+    nullptr,
+    nullptr,
+    RunUi,
 };
 } // namespace
 

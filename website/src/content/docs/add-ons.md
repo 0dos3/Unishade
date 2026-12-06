@@ -21,7 +21,21 @@ Click **Install** on one to download it, then use its switch to turn it on or of
 
 An add-on that changes the picture, as DLSS5 does, gets a tile in the menu next to the effects. It starts off in every preset: click its dot to turn it on, and the tile for its settings. Each preset keeps both, so a preset you share looks the same for anyone with the add-on.
 
-Depth's detail is saved for your PC, not in the preset.
+Depth's settings are saved for your PC, not in the preset.
+
+### Depth on a second graphics card
+
+On Windows, a PC with two graphics cards, such as a laptop with one built into the processor and a dedicated one, can estimate depth on the card that isn't drawing the game, so the game's card has less to do. **Run the model on** under Depth's settings picks where:
+
+- **Unishade's graphics card**, the default, keeps everything on one card.
+- **Another graphics card when it keeps up** moves the model to the other card, and back to Unishade's when depth takes longer than **Longest wait for depth** to arrive there. It tries the other card again after half a minute, then after longer and longer waits.
+- **Another graphics card** keeps the model there however slow it is.
+
+Only the model moves. Shrinking the picture for it and turning its result into depth stay on Unishade's card, so only a few megabytes cross between the cards for each estimate. The depth effects themselves still run on Unishade's card.
+
+Depth from the other card arrives a little later, and effects show the last depth until the next arrives, as they always do while the model works. With more than one other card, Depth picks the one with the most memory of its own. If that card stops working, such as when its driver restarts, Depth goes back to Unishade's card and says so, and tries the other card again later.
+
+Under the settings, Depth lists your graphics cards, says which one the model runs on and why, and how long depth takes from a frame to its result. Macs choose where the model runs themselves, so the setting is Windows only.
 
 ![Depth and DLSS5 settings](./images/addon-settings.png)
 
