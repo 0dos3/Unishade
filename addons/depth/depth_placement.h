@@ -6,7 +6,9 @@
 // only the model's small input and output cross between the cards.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -74,11 +76,16 @@ public:
     // Seconds before the other card is tried again, doubled each time up to the longest.
     static constexpr double kFirstRetry = 30;
     static constexpr double kLongestRetry = 600;
+    // The default of Longest wait for depth, used for a limit that is not a usable number.
+    static constexpr double kDefaultLimitMs = 250;
 
     // Where the model should run now. available says whether there is another card to run on. Changing choice or
     // limitMs starts over, so a new setting is tried at once.
     Where Decide(GpuChoice newChoice, double newLimitMs, bool available, double now)
     {
+        // A limit that is not a number would make every comparison false and keep a slow card for good.
+        if (!std::isfinite(newLimitMs) || newLimitMs <= 0)
+            newLimitMs = kDefaultLimitMs;
         if (newChoice != choice || newLimitMs != limitMs)
         {
             choice = newChoice;
@@ -127,20 +134,40 @@ public:
         return where;
     }
 
-    // An estimate finished on the card the model runs on, latencyMs after its frame arrived.
+    // An estimate finished on the card the model runs on, latencyMs after its frame arrived. A value that cannot be a
+    // time, such as one from a clock that went wrong, is left out rather than spoiling the average.
     void Observe(double latencyMs)
     {
+        if (!std::isfinite(latencyMs) || latencyMs < 0)
+            return;
         if (++seen <= kWarmup)
             return;
         average = count ? average + (latencyMs - average) * kSmoothing : latencyMs;
         ++count;
+        // A card that keeps working has earned short waits again after an earlier failure or giving the model back.
+        if (where == Where::Other && count == kDecideAfter && average <= limitMs)
+        {
+            failureWait = kFirstRetry;
+            retryAfter = kFirstRetry;
+        }
     }
 
-    // The other card failed, such as when its driver restarted. It is not used again for a while, also when the setting
-    // says to, and longer each time.
-    void Fail(const std::string& why, double now)
+    // What the model works on changed, such as its size or Detail, so the times measured before no longer say how fast
+    // it is.
+    void Restart() { Reset(); }
+
+    // The other card failed. A temporary failure, such as its driver restarting or a run that did not finish, keeps it
+    // out for a while, also when the setting asks for it, and longer each time. A permanent one, where the card lacks
+    // something the model needs, keeps it out until Unishade starts again, since building the model there again could
+    // only fail the same way.
+    void Fail(const std::string& why, double now, bool permanent = false)
     {
         failure = why;
+        if (permanent)
+        {
+            failedUntil = std::numeric_limits<double>::infinity();
+            return;
+        }
         failedUntil = now + failureWait;
         failureWait = std::min(failureWait * 2, kLongestRetry);
     }

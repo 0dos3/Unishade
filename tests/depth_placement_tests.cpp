@@ -1,6 +1,8 @@
 #include "depth/depth_placement.h"
 
+#include <cmath>
 #include <cstdio>
+#include <limits>
 
 using depth::Adapter;
 using depth::GpuChoice;
@@ -105,5 +107,84 @@ int main()
     failing.Fail("Again.", 100);
     ok &= Check(failing.Decide(GpuChoice::Other, 250, true, 100 + Placement::kFirstRetry) == Where::Unishade,
                 "a second failure waits longer");
+
+    // Times that cannot be times are left out.
+    Placement odd;
+    odd.Decide(GpuChoice::Automatic, 250, true, 0);
+    Feed(odd, 100);
+    odd.Observe(std::nan(""));
+    odd.Observe(std::numeric_limits<double>::infinity());
+    odd.Observe(-5);
+    ok &= Check(odd.Average() > 99 && odd.Average() < 101, "NaN, infinite and negative times leave the average alone");
+    ok &= Check(odd.Decide(GpuChoice::Automatic, 250, true, 1) == Where::Other, "and decide nothing");
+
+    // A limit that is not a usable number falls back to the default rather than keeping a slow card.
+    Placement badLimit;
+    badLimit.Decide(GpuChoice::Automatic, std::nan(""), true, 0);
+    Feed(badLimit, 400);
+    ok &= Check(badLimit.Decide(GpuChoice::Automatic, std::nan(""), true, 1) == Where::Unishade, "a NaN limit acts as the default");
+
+    // Missing samples: without estimates there is nothing to decide on, however long it has been.
+    Placement quiet;
+    quiet.Decide(GpuChoice::Automatic, 250, true, 0);
+    ok &= Check(quiet.Decide(GpuChoice::Automatic, 250, true, 10000) == Where::Other && !quiet.HasAverage(),
+                "no estimates keep the model where it is");
+
+    // Near the limit: an average right at it stays, so times that hover around it do not move the model.
+    Placement edge;
+    edge.Decide(GpuChoice::Automatic, 250, true, 0);
+    Feed(edge, 250);
+    ok &= Check(edge.Decide(GpuChoice::Automatic, 250, true, 1) == Where::Other, "an average at the limit keeps the model");
+    for (int i = 0; i < 5; ++i)
+        edge.Observe(i % 2 ? 260 : 240);
+    ok &= Check(edge.Decide(GpuChoice::Automatic, 250, true, 2) == Where::Other, "times around the limit keep it too");
+
+    // The retry wait has a ceiling.
+    Placement capped;
+    double now = 0;
+    for (int i = 0; i < 12; ++i)
+    {
+        capped.Decide(GpuChoice::Automatic, 250, true, now);
+        Feed(capped, 400);
+        capped.Decide(GpuChoice::Automatic, 250, true, now);
+        now += Placement::kLongestRetry + 1;
+    }
+    capped.Decide(GpuChoice::Automatic, 250, true, now);
+    Feed(capped, 400);
+    capped.Decide(GpuChoice::Automatic, 250, true, now);
+    ok &= Check(capped.Decide(GpuChoice::Automatic, 250, true, now + Placement::kLongestRetry) == Where::Other,
+                "the wait never grows past the longest");
+
+    // A card that works again after failing earns short waits back.
+    Placement recovered;
+    recovered.Decide(GpuChoice::Automatic, 250, true, 0);
+    recovered.Fail("Stopped.", 0);
+    recovered.Fail("Stopped again.", 1);
+    ok &= Check(recovered.Decide(GpuChoice::Automatic, 250, true, 1 + 2 * Placement::kFirstRetry) == Where::Other, "it comes back after the wait");
+    Feed(recovered, 100);
+    recovered.Fail("Once more.", 1000);
+    ok &= Check(recovered.Decide(GpuChoice::Automatic, 250, true, 1000 + Placement::kFirstRetry) == Where::Other,
+                "after working well, the next failure waits only the first wait");
+
+    // A permanent incompatibility is never retried, whatever the setting.
+    Placement incompatible;
+    incompatible.Decide(GpuChoice::Other, 250, true, 0);
+    incompatible.Fail("The cards cannot share memory.", 1, true);
+    ok &= Check(incompatible.Decide(GpuChoice::Other, 250, true, 1e9) == Where::Unishade, "a permanent failure is not retried");
+    ok &= Check(incompatible.Decide(GpuChoice::Automatic, 500, true, 2e9) == Where::Unishade, "not even after the setting changes");
+    ok &= Check(incompatible.Reason() == "The cards cannot share memory.", "and says why");
+
+    // The other card going away and coming back.
+    Placement comings;
+    ok &= Check(comings.Decide(GpuChoice::Automatic, 250, true, 0) == Where::Other, "the card is used while it is there");
+    ok &= Check(comings.Decide(GpuChoice::Automatic, 250, false, 1) == Where::Unishade, "not while it is not");
+    ok &= Check(comings.Decide(GpuChoice::Automatic, 250, true, 2) == Where::Other, "and again once it is back");
+
+    // A new model size or Detail starts the measurements over, without moving the model.
+    Placement resized;
+    resized.Decide(GpuChoice::Automatic, 250, true, 0);
+    Feed(resized, 100);
+    resized.Restart();
+    ok &= Check(!resized.HasAverage() && resized.Current() == Where::Other, "a restart clears the average and keeps the card");
     return ok ? 0 : 1;
 }
