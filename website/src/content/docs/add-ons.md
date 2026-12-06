@@ -33,9 +33,17 @@ On Windows, a PC with two graphics cards, such as a laptop with one built into t
 
 Only the model moves. Shrinking the picture for it and turning its result into depth stay on Unishade's card, so only a few megabytes cross between the cards for each estimate. The depth effects themselves still run on Unishade's card.
 
-Depth from the other card arrives a little later, and effects show the last depth until the next arrives, as they always do while the model works. With more than one other card, Depth picks the one with the most memory of its own. If that card stops working, such as when its driver restarts, Depth goes back to Unishade's card and says so, and tries the other card again later.
+This is experimental. It has only been checked on a PC with one graphics card standing in for two, so it's not yet known how much it speeds up a game.
 
-Under the settings, Depth lists your graphics cards, says which one the model runs on and why, and how long depth takes from a frame to its result. Macs choose where the model runs themselves, so the setting is Windows only.
+Depth from the other card arrives a little later, and effects show the last depth until the next arrives, as they always do while the model works. With more than one other card, Depth picks the one with the most memory of its own. Depth goes back to Unishade's card and says why when the other card:
+
+- **Stops working**, such as when its driver restarts. Depth tries it again later.
+- **Takes longer than 5 seconds** for one estimate. Depth tries it again later.
+- **Can't share memory or a fence with Unishade's card**, or lacks something else the model needs. Depth doesn't try it again until Unishade starts again.
+
+Depth never shows a result that was made for another game, capture or picture size. A result that arrives after one of those changed is dropped, and depth stays empty until the next one arrives.
+
+Under the settings, Depth lists your graphics cards, says which one the model runs on and why, how long depth takes from a frame to its result, how often it updates, and how old the depth shown is. It also counts results dropped as stale and the other card's failures, and shows the last problem. Macs choose where the model runs themselves, so the setting is Windows only.
 
 ![Depth and DLSS5 settings](./images/addon-settings.png)
 
