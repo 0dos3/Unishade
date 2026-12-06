@@ -45,6 +45,14 @@ Depth never shows a result that was made for another game, capture or picture si
 
 Under the settings, Depth lists your graphics cards, says which one the model runs on and why, how long depth takes from a frame to its result, how often it updates, and how old the depth shown is. It also counts results dropped as stale and the other card's failures, and shows the last problem. Macs choose where the model runs themselves, so the setting is Windows only.
 
+On Windows, it also shows:
+
+- **How far depth trails the picture**: how long ago the picture the depth was made from was last on screen, which is none once the picture stops changing.
+- **How long Unishade's card spends** copying and shrinking the picture for the model, and turning a result into depth.
+- **How long the worker waits** for the other card, and how long the copies there and back take, on cards that can time copies.
+
+Every half minute, Unishade's log gets a line with these figures. When Depth stops, the log gets each figure since it started.
+
 ![Depth and DLSS5 settings](./images/addon-settings.png)
 
 ## Add-ons from other people

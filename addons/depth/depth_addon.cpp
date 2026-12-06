@@ -11,10 +11,12 @@
 // D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER, with a fence shared the same way. A copy queue on Unishade's card moves them
 // between those buffers and the textures Direct3D 11 shares, so neither card waits for the processor.
 
+#include "depth_fault.h"
 #include "depth_job.h"
 #include "depth_model.h"
 #include "depth_placement.h"
 #include "depth_shared.h"
+#include "depth_stats.h"
 #include <unishade_addon.h>
 
 #include <d3d11_4.h>
@@ -31,6 +33,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -176,6 +179,67 @@ void Upsample(uint3 id : SV_DispatchThreadID)
 
 constexpr const char* kEntryPoints[] = { "Preprocess", "Peak", "Smooth", "Upsample" };
 
+// What Depth measures. The stages on a graphics card come from timestamps on that card's queue, read once the work is
+// done, so measuring never waits. Each is the time between two timestamps on one queue, since queues and cards each
+// have a clock of their own: how long work waited for another queue is not among them.
+enum Figure : size_t
+{
+    kCopy,       // Direct3D 11 copying the frame
+    kPreprocess, // and shrinking it into the model's input
+    kPeak,       // finding the nearest point of the model's output
+    kSmooth,
+    kUpsample,   // making DEPTH
+    kCopyIn,     // the model's card copying its input into its own memory
+    kModel,
+    kCopyOut,
+    kSend,       // Unishade's copy queue putting the input where the other card reads it
+    kReturn,     // and copying the other card's output back
+    kSubmit,     // the worker handing a run over, on the processor
+    kAwait,      // the worker waiting for the other card, on the processor
+    kLatency,    // from the frame arriving to its depth becoming DEPTH
+    kAge,        // how long ago DEPTH's picture was last shown when effects read it, 0 while it still is
+    kFigures,
+};
+
+constexpr const char* kFigureNames[] = { "copying the frame", "shrinking it", "finding the nearest point", "smoothing that", "making DEPTH",
+                                         "copying the input on the model's card", "the model", "copying the output on the model's card",
+                                         "sending the input to the other card", "copying the output back", "handing a run over, on the processor",
+                                         "waiting for the other card, on the processor", "from frame to DEPTH", "how far DEPTH trails the picture as effects read it" };
+static_assert(std::size(kFigureNames) == kFigures);
+
+std::vector<Series> MakeFigures()
+{
+    std::vector<Series> figures;
+    for (size_t i = 0; i < kFigures; ++i)
+        // Stages take fractions of a millisecond, and waits and ages up to seconds.
+        figures.emplace_back(i < kSubmit ? 0.01 : 1.0, 4000);
+    return figures;
+}
+
+// The points Direct3D 11 puts timestamps at in a frame: making DEPTH from the last result, then copying the frame and
+// making the next input. A frame that does only one of them has only its points.
+enum Point : size_t
+{
+    kPublishStart,
+    kPeakEnd,
+    kSmoothEnd,
+    kUpsampleEnd,
+    kCopyStart,
+    kCopyEnd,
+    kPreprocessEnd,
+    kPoints,
+};
+
+// Timestamps of one frame, read a few frames later.
+struct FrameTimer
+{
+    winrt::com_ptr<ID3D11Query> disjoint;
+    std::array<winrt::com_ptr<ID3D11Query>, kPoints> stamps;
+    unsigned used = 0;
+    bool open = false;
+    bool pending = false;
+};
+
 std::wstring Wide(const char* text)
 {
     const int size = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
@@ -238,7 +302,8 @@ struct Engine
     // On device: what the model reads and writes.
     winrt::com_ptr<ID3D12Resource> inputBuffer;
     winrt::com_ptr<ID3D12Resource> outputBuffer;
-    // Timestamps around the model on its queue.
+    // Timestamps on the model's queue: before and after copying the input in, after the model and after copying the
+    // output out.
     winrt::com_ptr<ID3D12QueryHeap> timerHeap;
     winrt::com_ptr<ID3D12Resource> timerReadback;
     UINT64 timerFrequency = 0;
@@ -263,6 +328,11 @@ struct Engine
     winrt::com_ptr<ID3D12Resource> thereOutput;
     UINT64 inputBytes = 0;
     UINT64 outputBytes = 0;
+    // Only when UNISHADE_DEPTH_FAULT holds the other card back: a fence on it that a run waits for, which the processor
+    // signals once opensAt passes, as Depth::OpenGate says.
+    winrt::com_ptr<ID3D12Fence> gate;
+    uint64_t gateValue = 0;
+    double opensAt = 0;
 
     // Set once it is retired: a fence the model's queue signals behind everything it was given, whether that fence could
     // be made, and the value of Unishade's copy queue's fence that the heap's last use there is done at.
@@ -318,7 +388,11 @@ private:
     std::unique_ptr<Engine> CreateOtherEngine();
     void CreateCrossBuffers(Engine& engine, UINT64 inputSize, UINT64 outputSize);
     void CreateTimer(Engine& engine);
-    double ModelMs() const;
+    void CreateBridgeTimer();
+    void RecordRunTimes();
+    void Act(Fault fault, unsigned count, const char* what);
+    void RemoveDevice(ID3D12Device* removed);
+    void OpenGate(Engine& engine);
     void Retire(std::unique_ptr<Engine> old);
     void DrainRetired();
     void SetStage(JobState stage);
@@ -340,6 +414,12 @@ private:
     void Publish();
     void LogState();
     const char* ModelCard() const;
+    void Record(Figure figure, double value);
+    void CreateFrameTimers();
+    void Stamp(Point point);
+    void EndFrameTimer();
+    void CollectFrameTimers(bool wait);
+    void LogFigures();
 
     const UnishadeHost& host;
     std::wstring directory;
@@ -413,6 +493,11 @@ private:
     winrt::com_ptr<ID3D12Fence> bridgeFence;
     uint64_t bridgeValue = 0;
     HANDLE otherEvent = nullptr;
+    // Timestamps around the copy queue's two copies, where copy queues can take them: before and after sending the
+    // input, before and after copying the output back.
+    winrt::com_ptr<ID3D12QueryHeap> bridgeTimerHeap;
+    winrt::com_ptr<ID3D12Resource> bridgeTimerReadback;
+    UINT64 bridgeTimerFrequency = 0;
 
     // The worker owns the engines, the Direct3D 12 side and the fields below. While busy is set it reads them and writes
     // the model's size and types, and the main thread only touches them while it is clear.
@@ -458,13 +543,24 @@ private:
     bool sharedHalfInput = false;
     bool sharedHalfOutput = false;
 
-    // For the log line every half minute.
+    // The failure UNISHADE_DEPTH_FAULT asks the worker to act out, and its counts of model loads and runs it strikes at.
+    std::vector<FaultPlan> faults;
+    // Whether Depth times its stages, which UNISHADE_DEPTH_TIMING=0 turns off.
+    bool timing = true;
+    unsigned loads = 0;
+    unsigned runs = 0;
+
+    // The worker's times for the run in flight, read once it is done.
+    std::atomic<double> awaitMs = 0;
+
+    // What Depth measures, for the log line every half minute and for since it started. Only the main thread uses them.
     Clock::time_point statisticsSince = Clock::now();
-    unsigned estimates = 0;
-    double observedMs = 0;
-    double submitMs = 0;
-    double modelMs = 0;
-    unsigned timedEstimates = 0;
+    std::vector<Series> interval = MakeFigures();
+    std::vector<Series> total = MakeFigures();
+    std::array<FrameTimer, 6> frameTimers;
+    size_t frameTimer = 0;
+    bool timed = false;
+    unsigned long long timersMissed = 0;
 
     // For the controls: averages since the model last moved, and counts since the add-on started.
     double latencyAverage = 0;
@@ -473,6 +569,9 @@ private:
     unsigned modelCount = 0;
     double publishedAt = -1;   // when the last result became DEPTH
     double publishedFrom = -1; // when the frame it came from arrived
+    uint64_t publishedPicture = 0;
+    double publishedShownAt = 0; // when DEPTH's picture was last shown
+    double jobShownAt = 0;       // and the estimate in flight's
     double rateSince = 0;
     unsigned rateCount = 0;
     double updateRate = 0;
@@ -524,6 +623,23 @@ Depth::Depth(const UnishadeHost& unishade) : host(unishade), directory(Wide(unis
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     winrt::check_hresult(device->CreateBuffer(&desc, nullptr, sizes.put()));
+    // For depth_check, which compares Depth with and without measuring its stages.
+    char off[2] = "";
+    timing = !(GetEnvironmentVariableA("UNISHADE_DEPTH_TIMING", off, sizeof(off)) == 1 && off[0] == '0');
+    if (!timing)
+        Log(UNISHADE_LOG_INFO, "UNISHADE_DEPTH_TIMING is 0, so Depth does not time its stages.");
+    CreateFrameTimers();
+
+    // For depth_check, which runs the paths a failing card takes on cards that work, as depth_fault.h says.
+    char plan[256] = "";
+    const DWORD length = GetEnvironmentVariableA("UNISHADE_DEPTH_FAULT", plan, sizeof(plan));
+    if (length > 0 && length < sizeof(plan))
+    {
+        if (ParseFaults(plan, faults))
+            Log(UNISHADE_LOG_WARNING, "UNISHADE_DEPTH_FAULT is set, so Depth acts out the failure %s, for testing.", plan);
+        else
+            Log(UNISHADE_LOG_WARNING, "UNISHADE_DEPTH_FAULT holds %s, which is no failure Depth can act out, so it is ignored.", plan);
+    }
 
     request = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     otherEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -544,6 +660,8 @@ Depth::~Depth()
         SetEvent(request);
         worker.join();
     }
+    CollectFrameTimers(true);
+    LogFigures();
     ReleaseD3D12();
     for (HANDLE handle : { inputHandle, outputHandle, request, otherEvent })
         if (handle)
@@ -580,6 +698,21 @@ void Depth::ListAdapters(IDXGIFactory4* factory, const LUID& unishade)
     // For depth_check on a computer with one graphics card: the same card stands in for the other one. Direct3D 12 makes
     // one device per card, so this runs every copy, fence and heap of the path between two cards, though not its speed,
     // and it cannot show what a second card's own driver does.
+    // For depth_check too: UNISHADE_DEPTH_OTHER=software takes the processor's Direct3D 12 adapter, WARP, for the other
+    // card. It is a device apart from Unishade's card's, so removing one leaves the other working, as with two cards, and
+    // it shares memory and fences with a graphics card. It only tests that path and its failures: it takes seconds for
+    // an estimate, and DirectML's model on it returns zeros, so its depth stays at the far plane.
+    char software[9] = "";
+    if (GetEnvironmentVariableA("UNISHADE_DEPTH_OTHER", software, sizeof(software)) == 8 && std::strcmp(software, "software") == 0)
+        for (size_t i = 0; i < adapters.size(); ++i)
+            if (adapters[i].software && SUCCEEDED(D3D12CreateDevice(found[i].get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr)))
+            {
+                otherAdapter = found[i];
+                otherName = adapters[i].name + " (software, for testing)";
+                otherUnavailable.clear();
+                Log(UNISHADE_LOG_INFO, "UNISHADE_DEPTH_OTHER is software, so the model's other card is %s.", adapters[i].name.c_str());
+                return;
+            }
     char same[2] = "";
     if (other < 0 && GetEnvironmentVariableA("UNISHADE_DEPTH_SAME_CARD", same, sizeof(same)) == 1 && same[0] == '1')
     {
@@ -629,12 +762,18 @@ void Depth::ReleaseD3D12()
         static_cast<void>(bridgeAllocator.detach());
         static_cast<void>(bridgeList.detach());
         static_cast<void>(bridgeFence.detach());
+        // The queue may still write its timestamps.
+        static_cast<void>(bridgeTimerHeap.detach());
+        static_cast<void>(bridgeTimerReadback.detach());
     }
     bridgeList = nullptr;
     bridgeAllocator = nullptr;
     bridgeQueue = nullptr;
     bridgeFence = nullptr;
     bridgeValue = 0;
+    bridgeTimerHeap = nullptr;
+    bridgeTimerReadback = nullptr;
+    bridgeTimerFrequency = 0;
     list = nullptr;
     allocator = nullptr;
     d3d12Fence = nullptr;
@@ -730,6 +869,33 @@ void Depth::CreateBridge()
     CreateLists(d3d12.get(), D3D12_COMMAND_LIST_TYPE_COPY, bridgeAllocator, bridgeList);
     winrt::check_hresult(d3d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(bridgeFence.put())));
     bridgeValue = 0;
+    CreateBridgeTimer();
+}
+
+// Timestamps on the copy queue, which only some cards take. Timing is only for the log and the controls, so copies run
+// without it.
+void Depth::CreateBridgeTimer()
+{
+    bridgeTimerHeap = nullptr;
+    bridgeTimerReadback = nullptr;
+    bridgeTimerFrequency = 0;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 options{};
+    if (!timing || FAILED(d3d12->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))) || !options.CopyQueueTimestampQueriesSupported)
+        return;
+    D3D12_QUERY_HEAP_DESC queries{};
+    queries.Type = D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP;
+    queries.Count = 4;
+    const D3D12_HEAP_PROPERTIES readback{ D3D12_HEAP_TYPE_READBACK };
+    const D3D12_RESOURCE_DESC desc = BufferDesc(4 * sizeof(UINT64), D3D12_RESOURCE_FLAG_NONE);
+    if (FAILED(bridgeQueue->GetTimestampFrequency(&bridgeTimerFrequency)) ||
+        FAILED(d3d12->CreateQueryHeap(&queries, IID_PPV_ARGS(bridgeTimerHeap.put()))) ||
+        FAILED(d3d12->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(bridgeTimerReadback.put()))))
+    {
+        bridgeTimerHeap = nullptr;
+        bridgeTimerReadback = nullptr;
+        bridgeTimerFrequency = 0;
+    }
 }
 
 // Readies the copy queue's list for new commands. Its allocator can only be reset once the queue finished what it was
@@ -750,11 +916,15 @@ std::unique_ptr<Engine> Depth::CreateOtherEngine()
         throw Incompatible("There is no other graphics card.");
     auto made = std::make_unique<Engine>();
     made->other = true;
+    Act(Fault::OtherDevice, loads, "DirectX 12 is unavailable on the other graphics card.");
     if (FAILED(D3D12CreateDevice(otherAdapter.get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(made->device.put()))))
         throw Incompatible("DirectX 12 is unavailable on " + otherName + ".");
     CreateLists(made->device.get(), D3D12_COMMAND_LIST_TYPE_DIRECT, made->allocator, made->list);
     if (!bridgeQueue)
         CreateBridge();
+    if (Plans(faults, Fault::OtherLate) || Plans(faults, Fault::OtherHang))
+        winrt::check_hresult(made->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(made->gate.put())));
+    Act(Fault::OtherFence, loads, "Unishade's graphics card cannot share a fence with another one.");
     constexpr D3D12_FENCE_FLAGS shared = D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER;
     if (FAILED(d3d12->CreateFence(0, shared, IID_PPV_ARGS(made->toOther.put()))))
         throw Incompatible("Unishade's graphics card cannot share a fence with another one.");
@@ -793,6 +963,7 @@ void Depth::CreateCrossBuffers(Engine& made, UINT64 inputSize, UINT64 outputSize
     // D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS would fit, but drivers refuse it with E_INVALIDARG on a heap shared across
     // adapters, as an NVIDIA GTX 1660 SUPER did.
     heap.Flags = D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER;
+    Act(Fault::OtherMemory, loads, "Unishade's graphics card cannot share memory with another one.");
     if (const HRESULT created = d3d12->CreateHeap(&heap, IID_PPV_ARGS(made.heap.put())); FAILED(created))
         throw Incompatible("Unishade's graphics card cannot share memory with another one (" + Hex(created) + ").");
     HANDLE handle = nullptr;
@@ -812,14 +983,16 @@ void Depth::CreateCrossBuffers(Engine& made, UINT64 inputSize, UINT64 outputSize
     made.outputBytes = outputSize;
 }
 
-// Timestamps on the queue the model runs on, around the model.
+// Timestamps on the queue the model runs on, around copying its input in, the model and copying its output out.
 void Depth::CreateTimer(Engine& made)
 {
+    if (!timing)
+        return;
     D3D12_QUERY_HEAP_DESC queries{};
     queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-    queries.Count = 2;
+    queries.Count = 4;
     const D3D12_HEAP_PROPERTIES readback{ D3D12_HEAP_TYPE_READBACK };
-    const D3D12_RESOURCE_DESC desc = BufferDesc(2 * sizeof(UINT64), D3D12_RESOURCE_FLAG_NONE);
+    const D3D12_RESOURCE_DESC desc = BufferDesc(4 * sizeof(UINT64), D3D12_RESOURCE_FLAG_NONE);
     // Timing is only for the controls and the log, so depth runs without it.
     if (FAILED(made.model->Queue()->GetTimestampFrequency(&made.timerFrequency)) ||
         FAILED(made.device->CreateQueryHeap(&queries, IID_PPV_ARGS(made.timerHeap.put()))) ||
@@ -832,21 +1005,80 @@ void Depth::CreateTimer(Engine& made)
     }
 }
 
-// The model's time on its card in the last run, or a negative number when it is not known. Both timestamps are on the
-// model's own queue, so they share a clock. Call while the worker is idle, after a run that finished.
-double Depth::ModelMs() const
+// Reads four timestamps a queue resolved into a readback buffer, and the milliseconds between each and the next. A
+// time that is not known, such as on a queue that wrapped its clock, is negative.
+std::array<double, 3> ReadTimes(ID3D12Resource* readback, UINT64 frequency)
 {
-    if (!engine || !engine->timerReadback || !engine->timerFrequency)
-        return -1;
+    std::array<double, 3> times{ -1, -1, -1 };
     void* data = nullptr;
-    const D3D12_RANGE range{ 0, 2 * sizeof(UINT64) };
-    if (FAILED(engine->timerReadback->Map(0, &range, &data)))
-        return -1;
-    UINT64 ticks[2];
+    const D3D12_RANGE range{ 0, 4 * sizeof(UINT64) };
+    if (!readback || !frequency || FAILED(readback->Map(0, &range, &data)))
+        return times;
+    UINT64 ticks[4];
     std::memcpy(ticks, data, sizeof(ticks));
     const D3D12_RANGE written{ 0, 0 };
-    engine->timerReadback->Unmap(0, &written);
-    return ticks[1] > ticks[0] ? static_cast<double>(ticks[1] - ticks[0]) * 1000.0 / static_cast<double>(engine->timerFrequency) : -1;
+    readback->Unmap(0, &written);
+    for (size_t i = 0; i < times.size(); ++i)
+        if (ticks[i + 1] >= ticks[i])
+            times[i] = static_cast<double>(ticks[i + 1] - ticks[i]) * 1000.0 / static_cast<double>(frequency);
+    return times;
+}
+
+// Records the times of the run that just finished: of each stage on the model's queue, and of the copy queue's copies
+// when the model ran on the other card. Each pair of timestamps is on one queue, so they share a clock. Call while the
+// worker is idle, after a run that finished.
+void Depth::RecordRunTimes()
+{
+    if (!engine)
+        return;
+    const std::array<double, 3> model = ReadTimes(engine->timerReadback.get(), engine->timerFrequency);
+    Record(kCopyIn, model[0]);
+    Record(kModel, model[1]);
+    Record(kCopyOut, model[2]);
+    if (model[1] >= 0)
+        modelAverage = modelCount++ ? modelAverage + (model[1] - modelAverage) * Placement::kSmoothing : model[1];
+    if (engine->other)
+    {
+        // The middle pair spans the other card's turn and the worker's wait, which are measured apart.
+        const std::array<double, 3> bridge = ReadTimes(bridgeTimerReadback.get(), bridgeTimerFrequency);
+        Record(kSend, bridge[0]);
+        Record(kReturn, bridge[2]);
+        Record(kAwait, awaitMs.load());
+    }
+    Record(kSubmit, workerMs.load() - (engine->other ? awaitMs.load() : 0));
+}
+
+// Throws as the failure would, when UNISHADE_DEPTH_FAULT asks for it at this count of loads or runs. What the other card
+// lacks counts as lasting, as the real failure would.
+void Depth::Act(Fault fault, unsigned count, const char* what)
+{
+    if (!Strikes(faults, fault, count))
+        return;
+    const std::string text = std::string(what) + " This failure was acted out, as UNISHADE_DEPTH_FAULT asks.";
+    if (fault == Fault::OtherDevice || fault == Fault::OtherFence || fault == Fault::OtherMemory)
+        throw Incompatible(text);
+    throw std::runtime_error(text);
+}
+
+// Removes a device as a driver that restarts would, which Direct3D 12 can do for testing.
+void Depth::RemoveDevice(ID3D12Device* removed)
+{
+    winrt::com_ptr<ID3D12Device5> testable;
+    if (removed && SUCCEEDED(removed->QueryInterface(IID_PPV_ARGS(testable.put()))))
+    {
+        Log(UNISHADE_LOG_WARNING, "Removing a Direct3D 12 device, as UNISHADE_DEPTH_FAULT asks.");
+        testable->RemoveDevice();
+    }
+}
+
+// Lets the other card start the run UNISHADE_DEPTH_FAULT held back, once its time comes. The worker calls this while it
+// waits for the other card and whenever it drains what was retired, so a run given up on still finishes later, as a
+// slow card's would.
+void Depth::OpenGate(Engine& held)
+{
+    // A gate that cannot be opened stays shut, as a card that hangs would.
+    if (held.gate && !held.Removed() && held.gate->GetCompletedValue() < held.gateValue && Seconds() >= held.opensAt)
+        static_cast<void>(held.gate->Signal(held.gateValue));
 }
 
 // Hands an engine over to be released once no graphics card uses it. Most are done already, or within the second this
@@ -888,8 +1120,14 @@ void Depth::Retire(std::unique_ptr<Engine> old)
 void Depth::DrainRetired()
 {
     for (const std::unique_ptr<Engine>& old : retired)
+    {
+        OpenGate(*old);
         old->ReleaseUnishadeSide();
+    }
+    const size_t kept = retired.size();
     std::erase_if(retired, [](const std::unique_ptr<Engine>& old) { return old->Finished(); });
+    if (retired.size() < kept)
+        Log(UNISHADE_LOG_INFO, "A graphics card finished the work it was given, so what that work used is released.");
     otherRetired = std::any_of(retired.begin(), retired.end(), [](const std::unique_ptr<Engine>& old) { return old->other; });
 }
 
@@ -906,19 +1144,25 @@ void Depth::RunHere(Engine& here, ID3D12Resource* inputTexture, ID3D12Resource* 
     winrt::check_hresult(queue->Wait(d3d12Fence.get(), inputValue));
     winrt::check_hresult(allocator->Reset());
     winrt::check_hresult(list->Reset(allocator.get(), nullptr));
-    RecordCopy(list.get(), inputTexture, here.inputBuffer.get(), true);
     if (here.timerHeap)
         list->EndQuery(here.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    RecordCopy(list.get(), inputTexture, here.inputBuffer.get(), true);
+    if (here.timerHeap)
+        list->EndQuery(here.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
     Execute(queue, list.get());
     here.model->Run();
     winrt::check_hresult(list->Reset(allocator.get(), nullptr));
     if (here.timerHeap)
-    {
-        list->EndQuery(here.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-        list->ResolveQueryData(here.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, here.timerReadback.get(), 0);
-    }
+        list->EndQuery(here.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
     RecordCopy(list.get(), outputTexture, here.outputBuffer.get(), false);
+    if (here.timerHeap)
+    {
+        list->EndQuery(here.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
+        list->ResolveQueryData(here.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, here.timerReadback.get(), 0);
+    }
     Execute(queue, list.get());
+    if (Strikes(faults, Fault::Removed, runs))
+        RemoveDevice(d3d12.get());
     winrt::check_hresult(queue->Signal(d3d12Fence.get(), inputValue + 1));
     outputQueued = inputValue + 1;
 }
@@ -935,6 +1179,7 @@ bool Depth::AwaitOther(Engine& other)
     winrt::check_hresult(other.fromOtherHere->SetEventOnCompletion(other.returned, otherEvent));
     for (;;)
     {
+        OpenGate(other);
         if (WaitForSingleObject(otherEvent, 20) == WAIT_OBJECT_0 && other.fromOtherHere->GetCompletedValue() >= other.returned)
             break;
         if (cancel || other.Removed())
@@ -952,7 +1197,15 @@ bool Depth::RunOnOther(Engine& other, ID3D12Resource* inputTexture, ID3D12Resour
 {
     PrepareBridge();
     winrt::check_hresult(bridgeQueue->Wait(d3d12Fence.get(), inputValue));
+    ID3D12QueryHeap* bridgeTimer = bridgeTimerHeap.get();
+    if (bridgeTimer)
+        bridgeList->EndQuery(bridgeTimer, D3D12_QUERY_TYPE_TIMESTAMP, 0);
     RecordCopy(bridgeList.get(), inputTexture, other.crossInput.get(), true);
+    if (bridgeTimer)
+    {
+        bridgeList->EndQuery(bridgeTimer, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        bridgeList->ResolveQueryData(bridgeTimer, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, bridgeTimerReadback.get(), 0);
+    }
     Execute(bridgeQueue.get(), bridgeList.get());
     winrt::check_hresult(bridgeQueue->Signal(other.toOther.get(), ++other.sent));
     winrt::check_hresult(bridgeQueue->Signal(bridgeFence.get(), ++bridgeValue));
@@ -960,32 +1213,57 @@ bool Depth::RunOnOther(Engine& other, ID3D12Resource* inputTexture, ID3D12Resour
     // The model's queue finished the run before this one, since the worker saw its output, so its allocator is free.
     ID3D12CommandQueue* queue = other.model->Queue();
     winrt::check_hresult(queue->Wait(other.toOtherThere.get(), other.sent));
+    const FaultPlan* late = Strikes(faults, Fault::OtherLate, runs);
+    if (other.gate && (late || Strikes(faults, Fault::OtherHang, runs)))
+    {
+        other.opensAt = late ? Seconds() + late->delayMs / 1000 : std::numeric_limits<double>::infinity();
+        winrt::check_hresult(queue->Wait(other.gate.get(), ++other.gateValue));
+        Log(UNISHADE_LOG_WARNING, "Holding %s back, as UNISHADE_DEPTH_FAULT asks.", otherName.c_str());
+    }
     winrt::check_hresult(other.allocator->Reset());
     winrt::check_hresult(other.list->Reset(other.allocator.get(), nullptr));
-    other.list->CopyBufferRegion(other.inputBuffer.get(), 0, other.thereInput.get(), 0, other.inputBytes);
     if (other.timerHeap)
         other.list->EndQuery(other.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    other.list->CopyBufferRegion(other.inputBuffer.get(), 0, other.thereInput.get(), 0, other.inputBytes);
+    if (other.timerHeap)
+        other.list->EndQuery(other.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
     Execute(queue, other.list.get());
     other.model->Run();
     winrt::check_hresult(other.list->Reset(other.allocator.get(), nullptr));
     if (other.timerHeap)
-    {
-        other.list->EndQuery(other.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-        other.list->ResolveQueryData(other.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, other.timerReadback.get(), 0);
-    }
+        other.list->EndQuery(other.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
     other.list->CopyBufferRegion(other.thereOutput.get(), 0, other.outputBuffer.get(), 0, other.outputBytes);
+    if (other.timerHeap)
+    {
+        other.list->EndQuery(other.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
+        other.list->ResolveQueryData(other.timerHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, other.timerReadback.get(), 0);
+    }
     Execute(queue, other.list.get());
     winrt::check_hresult(queue->Signal(other.fromOther.get(), ++other.returned));
+    if (Strikes(faults, Fault::OtherRemoved, runs))
+        RemoveDevice(other.device.get());
+    if (Strikes(faults, Fault::Removed, runs))
+        RemoveDevice(d3d12.get());
 
     SetStage(JobState::WaitingForOther);
-    if (!AwaitOther(other))
+    const auto waited = Clock::now();
+    const bool arrived = AwaitOther(other);
+    awaitMs = std::chrono::duration<double, std::milli>(Clock::now() - waited).count();
+    if (!arrived)
         return false;
 
     SetStage(JobState::Returning);
     PrepareBridge();
     // Already reached, so the copy queue does not wait; it orders the copy after the other card's writes to the heap.
     winrt::check_hresult(bridgeQueue->Wait(other.fromOtherHere.get(), other.returned));
+    if (bridgeTimer)
+        bridgeList->EndQuery(bridgeTimer, D3D12_QUERY_TYPE_TIMESTAMP, 2);
     RecordCopy(bridgeList.get(), outputTexture, other.crossOutput.get(), false);
+    if (bridgeTimer)
+    {
+        bridgeList->EndQuery(bridgeTimer, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+        bridgeList->ResolveQueryData(bridgeTimer, D3D12_QUERY_TYPE_TIMESTAMP, 2, 2, bridgeTimerReadback.get(), 2 * sizeof(UINT64));
+    }
     Execute(bridgeQueue.get(), bridgeList.get());
     winrt::check_hresult(bridgeQueue->Signal(d3d12Fence.get(), inputValue + 1));
     winrt::check_hresult(bridgeQueue->Signal(bridgeFence.get(), ++bridgeValue));
@@ -1076,9 +1354,11 @@ void Depth::Worker()
             if (!engine)
             {
                 SetStage(JobState::Loading);
+                ++loads;
                 loading = requestOther ? CreateOtherEngine() : std::make_unique<Engine>();
                 if (!loading->other)
                     loading->device = d3d12;
+                Act(Fault::ModelLoad, loads, "The model could not be built.");
                 loading->model = std::make_unique<DepthModel>();
                 loading->model->Load(directory, kModelFile, width, height, loading->device.get());
                 CreateTimer(*loading);
@@ -1096,6 +1376,8 @@ void Depth::Worker()
             if (inputValue)
             {
                 SetStage(JobState::Submitting);
+                ++runs;
+                Act(Fault::Submit, runs, "The graphics card did not take the model's run.");
                 if (engine->boundVersion != version)
                 {
                     inputTexture = outputTexture = nullptr;
@@ -1292,13 +1574,126 @@ void Depth::CreateShared()
 void Depth::Publish()
 {
     winrt::check_hresult(context->Wait(fence.get(), inputValue + 1));
+    Stamp(kPublishStart);
     const UINT zero[4] = {};
     context->ClearUnorderedAccessViewUint(keysTarget.get(), zero);
     const UINT pixels = static_cast<UINT>(width * height);
     Dispatch(1, { nullptr, outputView.get() }, { nullptr, keysTarget.get() }, (pixels + 255) / 256, 1);
+    Stamp(kPeakEnd);
     Dispatch(2, {}, { nullptr, keysTarget.get(), stateTarget.get() }, 1, 1);
+    Stamp(kSmoothEnd);
     Dispatch(3, { frameView.get(), outputView.get(), stateView.get(), guideView.get() }, { nullptr, nullptr, nullptr, depthTarget.get() },
              (sourceWidth + 15) / 16, (sourceHeight + 15) / 16);
+    Stamp(kUpsampleEnd);
+}
+
+void Depth::Record(Figure figure, double value)
+{
+    interval[figure].Add(value);
+    total[figure].Add(value);
+}
+
+// Timing is only for the log and the controls, so a card that lacks the queries runs without it.
+void Depth::CreateFrameTimers()
+{
+    if (!timing)
+        return;
+    D3D11_QUERY_DESC disjoint{ D3D11_QUERY_TIMESTAMP_DISJOINT };
+    D3D11_QUERY_DESC stamp{ D3D11_QUERY_TIMESTAMP };
+    for (FrameTimer& timer : frameTimers)
+    {
+        if (FAILED(device->CreateQuery(&disjoint, timer.disjoint.put())))
+            return;
+        for (winrt::com_ptr<ID3D11Query>& query : timer.stamps)
+            if (FAILED(device->CreateQuery(&stamp, query.put())))
+                return;
+    }
+    timed = true;
+}
+
+// Takes a timestamp at a point of this frame's work. The frame's timer is started at its first point, so frames with no
+// work take none. A timer whose last frame was not read yet is taken over, and that frame goes unmeasured.
+void Depth::Stamp(Point point)
+{
+    if (!timed)
+        return;
+    FrameTimer& timer = frameTimers[frameTimer];
+    if (!timer.open)
+    {
+        if (timer.pending)
+            ++timersMissed;
+        timer.pending = false;
+        timer.used = 0;
+        timer.open = true;
+        context->Begin(timer.disjoint.get());
+    }
+    context->End(timer.stamps[point].get());
+    timer.used |= 1u << point;
+}
+
+void Depth::EndFrameTimer()
+{
+    FrameTimer& timer = frameTimers[frameTimer];
+    if (!timer.open)
+        return;
+    context->End(timer.disjoint.get());
+    timer.open = false;
+    timer.pending = true;
+    frameTimer = (frameTimer + 1) % frameTimers.size();
+}
+
+// Records the stages of every frame whose timestamps arrived, without waiting for the graphics card, unless wait is set,
+// as when Depth stops.
+void Depth::CollectFrameTimers(bool wait)
+{
+    if (!timed)
+        return;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(200);
+    const UINT flags = wait ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH;
+    static constexpr struct
+    {
+        Figure figure;
+        Point from, to;
+    } kStages[] = { { kPeak, kPublishStart, kPeakEnd }, { kSmooth, kPeakEnd, kSmoothEnd }, { kUpsample, kSmoothEnd, kUpsampleEnd },
+                    { kCopy, kCopyStart, kCopyEnd }, { kPreprocess, kCopyEnd, kPreprocessEnd } };
+    for (FrameTimer& timer : frameTimers)
+    {
+        if (!timer.pending)
+            continue;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock{};
+        HRESULT ready;
+        while ((ready = context->GetData(timer.disjoint.get(), &clock, sizeof(clock), flags)) == S_FALSE && wait && Clock::now() < deadline)
+            Sleep(1);
+        if (ready != S_OK)
+            continue;
+        std::array<UINT64, kPoints> ticks{};
+        bool complete = true;
+        for (size_t point = 0; point < kPoints; ++point)
+            if (timer.used & (1u << point))
+                complete &= context->GetData(timer.stamps[point].get(), &ticks[point], sizeof(UINT64), flags) == S_OK;
+        if (!complete)
+            continue;
+        timer.pending = false;
+        // A disjoint frame had its clock change speed, such as when the card changed its clock, so its times say nothing.
+        if (clock.Disjoint || !clock.Frequency)
+            continue;
+        for (const auto& span : kStages)
+            if ((timer.used & (1u << span.from)) && (timer.used & (1u << span.to)) && ticks[span.to] >= ticks[span.from])
+                Record(span.figure, static_cast<double>(ticks[span.to] - ticks[span.from]) * 1000.0 / static_cast<double>(clock.Frequency));
+    }
+}
+
+// Writes to the log what Depth measured since it started, for depth_check and for reports of problems.
+void Depth::LogFigures()
+{
+    Log(UNISHADE_LOG_INFO, "Since starting: %llu results became DEPTH, %llu frames were skipped while the model ran, %llu results were dropped as stale, "
+                           "%llu failures of the other card, %llu frames went untimed.",
+        static_cast<unsigned long long>(total[kLatency].Count()), skipped, discarded, otherFailures, timersMissed);
+    for (size_t figure = 0; figure < kFigures; ++figure)
+        if (const Series& series = total[figure]; series.Count())
+            Log(UNISHADE_LOG_INFO, "Since starting, %s took %.3f ms on average, %.3f ms in the middle, %.3f ms in 95%% and %.3f ms at most, over %llu.",
+                kFigureNames[figure], series.Mean(), series.Percentile(0.5), series.Percentile(0.95), series.Max(),
+                static_cast<unsigned long long>(series.Count()));
 }
 
 void Depth::LogState()
@@ -1325,6 +1720,8 @@ void Depth::Open(const UnishadeFrame& frame)
     winrt::check_hresult(device->CreateUnorderedAccessView(depth.get(), nullptr, depthTarget.put()));
     generation = frame.generation;
     lastInput.reset();
+    // DEPTH starts over at the far plane, so it has no frame until the next result.
+    publishedFrom = -1;
 }
 
 void Depth::Frame(const UnishadeFrame& frame)
@@ -1340,8 +1737,21 @@ void Depth::Frame(const UnishadeFrame& frame)
         const float farPlane[4] = { 1, 1, 1, 1 };
         context->ClearUnorderedAccessViewFloat(depthTarget.get(), farPlane);
     }
+    CollectFrameTimers(false);
     const auto choice = static_cast<GpuChoice>(std::clamp(static_cast<int>(frame.settings[kModelGpuSetting][0]), 0, 2));
     Update(color.get(), frame.picture, LongestSide(frame), choice, frame.settings[kModelGpuWaitSetting][0]);
+    EndFrameTimer();
+    // Effects read DEPTH after this, so this is how far it trails the picture when they do: how long ago its picture was
+    // last shown, which is none while it still is, however long ago depth was made, as in a still scene.
+    const double now = Seconds();
+    if (busy && frame.picture == job.picture)
+        jobShownAt = now;
+    if (publishedFrom >= 0)
+    {
+        if (frame.picture == publishedPicture)
+            publishedShownAt = now;
+        Record(kAge, (now - publishedShownAt) * 1000);
+    }
     winrt::check_hresult(context->Signal(hostFence.get(), frame.signal));
     context->Flush();
 }
@@ -1431,19 +1841,14 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
                 {
                     Publish();
                     const double latency = std::chrono::duration<double, std::milli>(Clock::now() - requestedAt).count();
-                    ++estimates;
-                    observedMs += latency;
-                    submitMs += workerMs.load();
+                    Record(kLatency, latency);
+                    RecordRunTimes();
                     placement.Observe(latency);
                     latencyAverage = latencyCount++ ? latencyAverage + (latency - latencyAverage) * Placement::kSmoothing : latency;
-                    if (const double gpu = ModelMs(); gpu >= 0)
-                    {
-                        modelMs += gpu;
-                        ++timedEstimates;
-                        modelAverage = modelCount++ ? modelAverage + (gpu - modelAverage) * Placement::kSmoothing : gpu;
-                    }
                     publishedAt = Seconds();
                     publishedFrom = publishedAt - latency / 1000;
+                    publishedPicture = job.picture;
+                    publishedShownAt = jobShownAt;
                     ++rateCount;
                     if (publishedAt - rateSince >= 2)
                     {
@@ -1457,15 +1862,22 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
     }
     if (Clock::now() - statisticsSince >= kStatisticsInterval)
     {
-        if (estimates)
+        if (const uint64_t estimates = interval[kLatency].Count())
+        {
+            const auto mean = [&](Figure figure) { return interval[figure].Mean(); };
             Log(UNISHADE_LOG_INFO,
-                "%u estimates in %lld s on %s, %.1f ms each from frame to result, %.1f ms to submit, %.1f ms for the model. Since starting: %llu "
-                "frames skipped while the model ran, %llu results dropped as stale, %llu failures of the other card.",
-                estimates, static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - statisticsSince).count()), ModelCard(),
-                observedMs / estimates, submitMs / estimates, timedEstimates ? modelMs / timedEstimates : 0.0, skipped, discarded, otherFailures);
+                "%llu estimates in %lld s on %s, %.1f ms each from frame to result (%.1f in 95%%), %.1f ms to hand over, %.1f ms for the model. "
+                "On Unishade's card a frame took %.2f ms to copy and shrink, and %.2f ms to make DEPTH. DEPTH's frame was %.0f ms old as effects "
+                "read it (%.0f in 95%%). Since starting: %llu frames skipped while the model ran, %llu results dropped as stale, %llu failures "
+                "of the other card.",
+                static_cast<unsigned long long>(estimates),
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - statisticsSince).count()), ModelCard(),
+                mean(kLatency), interval[kLatency].Percentile(0.95), mean(kSubmit), mean(kModel), mean(kCopy) + mean(kPreprocess),
+                mean(kPeak) + mean(kSmooth) + mean(kUpsample), mean(kAge), interval[kAge].Percentile(0.95), skipped, discarded, otherFailures);
+        }
         statisticsSince = Clock::now();
-        estimates = timedEstimates = 0;
-        observedMs = submitMs = modelMs = 0;
+        for (Series& series : interval)
+            series.Clear();
     }
 
     // The shared textures and fence belong to the removed device. Asking for the model again makes the worker create a
@@ -1511,8 +1923,11 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
     if (!input)
         CreateShared();
 
+    Stamp(kCopyStart);
     context->CopyResource(frameCopy.get(), source);
+    Stamp(kCopyEnd);
     Dispatch(0, { frameView.get() }, { inputTarget.get(), nullptr, nullptr, nullptr, guideTarget.get() }, (width + 15) / 16, (height + 15) / 16);
+    Stamp(kPreprocessEnd);
     fenceValue += 2;
     winrt::check_hresult(context->Signal(fence.get(), fenceValue - 1));
     job = JobKey{ generation, picture, desc.Width, desc.Height, width, height, version };
@@ -1552,10 +1967,33 @@ void Depth::Ui(const UnishadeUi& ui)
             std::snprintf(line, sizeof(line), "Depth takes %.0f ms from frame to result.", latencyAverage);
         ui.text(&ui, line);
     }
-    if (publishedAt >= 0)
+    if (publishedFrom >= 0)
     {
         std::snprintf(line, sizeof(line), "Depth updates %.1f times a second. The depth shown is from a frame %.0f ms old.", updateRate,
                       (Seconds() - publishedFrom) * 1000);
+        ui.text(&ui, line);
+    }
+    if (total[kAge].Count())
+    {
+        std::snprintf(line, sizeof(line), "Effects get depth that trails the picture by %.0f ms on average and %.0f ms in 95%% of frames, by none once it stops.",
+                      total[kAge].Mean(), total[kAge].Percentile(0.95));
+        ui.text(&ui, line);
+    }
+    if (total[kCopy].Count() || total[kUpsample].Count())
+    {
+        const auto mean = [&](Figure figure) { return total[figure].Mean(); };
+        std::snprintf(line, sizeof(line),
+                      "On Unishade's graphics card, a new input takes %.2f ms to copy and %.2f ms to shrink, and a result %.2f ms to become DEPTH.",
+                      mean(kCopy), mean(kPreprocess), mean(kPeak) + mean(kSmooth) + mean(kUpsample));
+        ui.text(&ui, line);
+    }
+    if (runsOnOther && total[kAwait].Count())
+    {
+        if (total[kSend].Count())
+            std::snprintf(line, sizeof(line), "The worker waits %.1f ms for the other card's result, and copies take %.2f ms there and %.2f ms back.",
+                          total[kAwait].Mean(), total[kSend].Mean(), total[kReturn].Mean());
+        else
+            std::snprintf(line, sizeof(line), "The worker waits %.1f ms for the other card's result.", total[kAwait].Mean());
         ui.text(&ui, line);
     }
     if (discarded || otherFailures)
