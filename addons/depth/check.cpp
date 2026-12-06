@@ -627,8 +627,10 @@ int Main(int argc, wchar_t** argv)
     // a whole brought to the same scale, that matches it best. The moving part is seen differently against each part
     // of the background, so this is only measured on a pan.
     const int direction = partFile ? (scroll < 0 ? -1 : 1) : (scroll < 0 ? 1 : -1);
+    // Far enough for depth a few hundred milliseconds old on a pan of a few pixels a frame. A shift at the edge of it says
+    // only that depth trailed by that much or more, so those frames are counted.
+    constexpr int kReach = 128;
     const auto trail = [&](int i) {
-        constexpr int kReach = 48;
         std::optional<double> best;
         int bestShift = 0;
         for (int shift = -kReach; shift <= kReach; ++shift)
@@ -703,7 +705,9 @@ int Main(int argc, wchar_t** argv)
             continue;
         flicker.push_back(change.difference);
         pulse.push_back(change.scale);
-        if (!partFile)
+        // Lag is found by matching against the frame at rest, which a long pan leaves far behind. Where less than half of
+        // the picture still overlaps it, the match says little, so those frames are left out.
+        if (!partFile && std::abs(layouts[index].offset - layouts[total - 1].offset) <= width / 2)
             lag.push_back(trail(index));
         if (rest.pixels)
         {
@@ -730,7 +734,16 @@ int Main(int argc, wchar_t** argv)
         std::printf("At rest, it changed by %.3f%% frame to frame (%.3f%%), and %.3f%% of pixels jumped by an edge's step (%.3f%%).\n",
                     100 * Mean(resting), 100 * Worst(resting), 100 * Mean(jumps), 100 * Worst(jumps));
     if (!lag.empty())
-        std::printf("Depth trailed the picture by %.1f pixels on average, and %.0f at most.\n", Mean(lag), *std::max_element(lag.begin(), lag.end()));
+    {
+        std::vector<double> sorted = lag;
+        std::sort(sorted.begin(), sorted.end());
+        const auto atReach = std::count_if(sorted.begin(), sorted.end(), [&](double value) { return std::abs(value) >= kReach; });
+        const double perFrame = std::max(1, std::abs(scroll));
+        std::printf("Depth trailed the picture by %.1f pixels on average, %.0f in the middle frame, %.0f in 95%% of frames and %.0f at most"
+                    " (%lld of %zu frames at the %d pixels measured). That is %.1f frames, or %.0f ms, on average.\n",
+                    Mean(lag), sorted[sorted.size() / 2], sorted[sorted.size() * 95 / 100], sorted.back(), static_cast<long long>(atReach), sorted.size(), kReach,
+                    Mean(lag) / perFrame, Mean(lag) / perFrame * 1000 / fps);
+    }
     if (partFile)
         std::printf("On the moving part it was %.3f%% from rest, and %.3f%% where the part had just uncovered the background.\n", 100 * Mean(part),
                     100 * Mean(wake));
@@ -751,8 +764,9 @@ int Main(int argc, wchar_t** argv)
         std::printf(".\n");
     }
     std::sort(frameTimes.begin(), frameTimes.end());
-    std::printf("A frame took the add-on %.2f ms on the processor and %.2f ms until the graphics card was done, %.2f ms in 99%% of frames and "
-                "%.2f ms at worst.\n",
+    // Only the frame's own path: the model runs apart from it, on the add-on's worker, and shows in how far depth trails.
+    std::printf("A frame took the add-on %.2f ms on the processor and %.2f ms until the graphics card was done with the frame's own work, %.2f ms "
+                "in 99%% of frames and %.2f ms at worst. The model runs apart from that.\n",
                 callMs / total, frameMs / total, frameTimes[frameTimes.size() * 99 / 100], worstMs);
     std::printf("Starting took %.0f ms, the slowest of the first frames %.0f ms, and depth came after %d frames.\n", createMs, firstCallsMs,
                 warmFrames - kWarm + 1);
