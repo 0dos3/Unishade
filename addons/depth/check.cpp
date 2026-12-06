@@ -2,6 +2,8 @@
 // and how sharp its edges are.
 // depth_check <Depth.dll> <add-on folder> <image> <output folder> [--size WxH] [--frames N] [--hold N] [--scroll X]
 //     [--fps N] [--detail N] [--gpu N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]
+//     [--mode quality|performance] [--repeat N] [--generation-at N] [--detail-at N:D] [--load MS] [--wait-depth 0]
+//     [--csv <file>]
 // The picture is a part of the image, the size given, that moves across it by scroll pixels a frame for frames frames
 // and then stays for hold frames. With --part, the picture stays still and a rectangle from the other image moves
 // across it instead. With --cut, the picture comes from the other image from moving frame cut-at on. With --hud, still
@@ -13,10 +15,24 @@
 // and the figures of every frame to frames.csv. --gpu sets Run the model on, by its place in the list: 1 for another
 // graphics card when it keeps up, 2 for another one. With UNISHADE_DEPTH_SAME_CARD=1 in the environment, the add-on takes
 // the card Unishade draws with for the other one too, which runs the path between two cards on a computer with one.
+//
+// Quality mode, the default, reads depth back after every frame to measure it, which makes the graphics card finish
+// first. Performance mode only reads it until depth arrives, so the frame times are the add-on's alone, and says nothing
+// about depth itself. --repeat runs it all that many times, loading the add-on again each time, and gives the spread of
+// the figures. --generation-at makes Unishade's images new from that measured frame on, as a game or capture switch
+// does, and --detail-at sets Detail to D from frame N on. The add-on writes what it measured of each stage to the log
+// when it stops, which this prints. With UNISHADE_DEPTH_FAULT in the environment, the add-on acts out a failure of a
+// graphics card, as depth_fault.h says.
+//
+// none for Depth.dll runs the frames without an add-on, to compare with. --load runs work like a game's on the same
+// card before each frame, on a device of its own, sized to take MS milliseconds alone, and says how long it took with
+// Depth running, which is how much Depth holds a game up. --wait-depth 0 starts measuring after five seconds even when
+// no depth arrived, for an other card whose depth never does. --csv adds a line of figures for each run to a file.
 
 #include <unishade_addon.h>
 
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <winrt/base.h>
 
@@ -252,6 +268,133 @@ double Worst(std::vector<double> values)
     return sum / count;
 }
 
+// Work like a game's on the graphics card: a compute shader that keeps the card busy for a set time, on a device of its
+// own, as a game's work is in a process of its own. How long it takes each frame shows how much Depth's work on the
+// same card holds it up.
+class Load
+{
+public:
+    Load(IDXGIAdapter1* adapter, double targetMs)
+    {
+        winrt::com_ptr<ID3D11Device> created;
+        winrt::com_ptr<ID3D11DeviceContext> createdContext;
+        winrt::check_hresult(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, created.put(), nullptr,
+                                               createdContext.put()));
+        device = created.as<ID3D11Device5>();
+        context = createdContext.as<ID3D11DeviceContext4>();
+        constexpr char kShader[] = R"(
+cbuffer Work : register(b0) { uint Steps; };
+RWStructuredBuffer<float> Sink : register(u0);
+[numthreads(64, 1, 1)]
+void Main(uint3 id : SV_DispatchThreadID)
+{
+    float a = id.x * 1e-3, b = 1.0001;
+    for (uint i = 0; i < Steps; ++i)
+        a = a * b + 1e-7;
+    Sink[id.x] = a;
+})";
+        winrt::com_ptr<ID3DBlob> code, errors;
+        winrt::check_hresult(D3DCompile(kShader, sizeof(kShader) - 1, "load", nullptr, nullptr, "Main", "cs_5_0", 0, 0, code.put(), errors.put()));
+        winrt::check_hresult(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, shader.put()));
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = kThreads * 4;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        desc.StructureByteStride = 4;
+        winrt::check_hresult(device->CreateBuffer(&desc, nullptr, sink.put()));
+        winrt::check_hresult(device->CreateUnorderedAccessView(sink.get(), nullptr, sinkView.put()));
+        D3D11_BUFFER_DESC constants{};
+        constants.ByteWidth = 16;
+        constants.Usage = D3D11_USAGE_DEFAULT;
+        constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        winrt::check_hresult(device->CreateBuffer(&constants, nullptr, work.put()));
+        winrt::check_hresult(device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.put())));
+        done.attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+
+        // Finds how many steps take the time wanted, from the fastest of a few tries at a known count, while nothing else
+        // runs.
+        SetSteps(4096);
+        double fastest = 1e9;
+        for (int i = 0; i < 8; ++i)
+            fastest = std::min(fastest, Run());
+        SetSteps(static_cast<UINT>(std::clamp(4096 * targetMs / std::max(fastest, 1e-3), 16.0, 1e8)));
+        fastest = 1e9;
+        for (int i = 0; i < 8; ++i)
+            fastest = std::min(fastest, Run());
+        std::printf("The game's work alone takes %.2f ms a frame.\n", fastest);
+    }
+
+    // Runs the work once and returns how long it took from handing it over until the card was done, in milliseconds.
+    double Run()
+    {
+        const auto started = Clock::now();
+        ID3D11Buffer* buffers[] = { work.get() };
+        ID3D11UnorderedAccessView* views[] = { sinkView.get() };
+        context->CSSetShader(shader.get(), nullptr, 0);
+        context->CSSetConstantBuffers(0, 1, buffers);
+        context->CSSetUnorderedAccessViews(0, 1, views, nullptr);
+        context->Dispatch(kThreads / 64, 1, 1);
+        winrt::check_hresult(context->Signal(fence.get(), ++value));
+        winrt::check_hresult(fence->SetEventOnCompletion(value, done.get()));
+        context->Flush();
+        if (WaitForSingleObject(done.get(), 5000) != WAIT_OBJECT_0)
+            throw std::runtime_error("The game's work did not finish.");
+        return std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+    }
+
+private:
+    // Enough threads to fill a graphics card, so the work holds all of it as a game's does.
+    static constexpr UINT kThreads = 64 * 1024;
+
+    void SetSteps(UINT steps)
+    {
+        const UINT values[4] = { steps };
+        context->UpdateSubresource(work.get(), 0, nullptr, values, 0, 0);
+    }
+
+    winrt::com_ptr<ID3D11Device5> device;
+    winrt::com_ptr<ID3D11DeviceContext4> context;
+    winrt::com_ptr<ID3D11ComputeShader> shader;
+    winrt::com_ptr<ID3D11Buffer> sink;
+    winrt::com_ptr<ID3D11UnorderedAccessView> sinkView;
+    winrt::com_ptr<ID3D11Buffer> work;
+    winrt::com_ptr<ID3D11Fence> fence;
+    winrt::handle done;
+    uint64_t value = 0;
+};
+
+double Percentile(std::vector<double> values, double share)
+{
+    if (values.empty())
+        return 0;
+    std::sort(values.begin(), values.end());
+    return values[std::min(values.size() - 1, static_cast<size_t>(share * static_cast<double>(values.size())))];
+}
+
+// What one run measured, for the figures over all of them.
+struct Result
+{
+    double callMs = 0;
+    double frameMs = 0;
+    double medianMs = 0;
+    double p95Ms = 0;
+    double p99Ms = 0;
+    double loadMs = 0;
+    double loadMedianMs = 0;
+    double loadP95Ms = 0;
+    double loadP99Ms = 0;
+    double loadWorstMs = 0;
+    double worstMs = 0;
+    double createMs = 0;
+    int firstFrames = 0;
+    double updates = 0;
+    double updatedMs = 0;
+    double otherMs = 0;
+    double lag = 0;
+    double lagP95 = 0;
+};
+
 double Mean(const std::vector<double>& values)
 {
     double sum = 0;
@@ -265,16 +408,20 @@ int Main(int argc, wchar_t** argv)
     if (argc < 5)
     {
         std::printf("depth_check <Depth.dll> <add-on folder> <image> <output folder> [--size WxH] [--frames N] [--hold N] [--scroll X]\n"
-                    "    [--fps N] [--detail N] [--gpu N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]\n");
+                    "    [--fps N] [--detail N] [--gpu N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]\n"
+                    "    [--mode quality|performance] [--repeat N] [--generation-at N] [--detail-at N:D] [--load MS] [--wait-depth 0]\n"
+                    "    [--csv <file>]\n");
         return 2;
     }
     const std::filesystem::path module = std::filesystem::absolute(argv[1]), output = argv[4];
     std::string folder = std::filesystem::absolute(argv[2]).string();
     if (folder.back() != '\\' && folder.back() != '/')
         folder += '\\';
-    int width = 1280, height = 720, frames = 120, hold = 60, scroll = 4, fps = 60, cutAt = -1;
-    float detail = 1, gpu = 0, dark = 0, grain = 0;
-    bool hud = false;
+    int width = 1280, height = 720, frames = 120, hold = 60, scroll = 4, fps = 60, cutAt = -1, repeat = 1, generationAt = -1, detailAt = -1;
+    float detail = 1, gpu = 0, dark = 0, grain = 0, laterDetail = 1;
+    bool hud = false, performance = false, waitDepth = true;
+    double loadTarget = 0;
+    const wchar_t* csvFile = nullptr;
     const wchar_t* partFile = nullptr;
     const wchar_t* cutFile = nullptr;
     for (int index = 5; index + 1 < argc; index += 2)
@@ -310,6 +457,29 @@ int Main(int argc, wchar_t** argv)
             dark = static_cast<float>(_wtof(value));
         else if (option == L"--grain")
             grain = static_cast<float>(_wtof(value));
+        else if (option == L"--mode")
+        {
+            if (std::wstring(value) != L"quality" && std::wstring(value) != L"performance")
+                throw std::runtime_error("The mode is quality or performance.");
+            performance = std::wstring(value) == L"performance";
+        }
+        else if (option == L"--load")
+            loadTarget = std::max(0.0, _wtof(value));
+        else if (option == L"--wait-depth")
+            waitDepth = _wtoi(value) != 0;
+        else if (option == L"--csv")
+            csvFile = value;
+        else if (option == L"--repeat")
+            repeat = std::max(1, _wtoi(value));
+        else if (option == L"--generation-at")
+            generationAt = _wtoi(value);
+        else if (option == L"--detail-at")
+        {
+            int changed = 0;
+            if (swscanf_s(value, L"%d:%d", &detailAt, &changed) != 2)
+                throw std::runtime_error("--detail-at is N:D.");
+            laterDetail = static_cast<float>(changed);
+        }
         else
             throw std::runtime_error("Unknown option.");
     }
@@ -366,6 +536,7 @@ int Main(int argc, wchar_t** argv)
     if (dark > 0 || grain > 0)
         std::printf("Darkened by %.2f, with grain of %.1f levels\n", dark, grain);
     std::filesystem::create_directories(output);
+    std::vector<Result> results;
 
     winrt::com_ptr<IDXGIFactory1> factory;
     winrt::check_hresult(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())));
@@ -399,381 +570,514 @@ int Main(int argc, wchar_t** argv)
     winrt::com_ptr<ID3D11Texture2D> readable;
     winrt::check_hresult(device->CreateTexture2D(&staging, nullptr, readable.put()));
 
-    const auto loadStarted = Clock::now();
-    const HMODULE library = LoadLibraryW(module.c_str());
-    if (!library)
-        throw std::runtime_error("Could not load " + module.string() + ": error " + std::to_string(GetLastError()));
-    const auto getAddon = reinterpret_cast<UnishadeGetAddonFunction>(GetProcAddress(library, "UnishadeGetAddon"));
-    if (!getAddon)
-        throw std::runtime_error("The module is not an add-on.");
-    const UnishadeAddon* addon = getAddon();
-    UnishadeHost host{};
-    host.size = sizeof(host);
-    host.version = UNISHADE_API_VERSION;
-    host.unishade = "check";
-    host.folder = folder.c_str();
-    host.dataFolder = folder.c_str();
-    std::memcpy(host.adapter, &description.AdapterLuid, sizeof(LUID));
-    host.log = Log;
-    char error[512] = "";
-    void* instance = addon->create(&host, error, sizeof(error));
-    if (!instance)
-        throw std::runtime_error(std::string("The add-on did not start: ") + error);
-    const double createMs = std::chrono::duration<double, std::milli>(Clock::now() - loadStarted).count();
+    std::optional<Load> load;
+    if (loadTarget > 0)
+        load.emplace(adapter.get(), loadTarget);
 
-    std::vector<std::array<float, 4>> settings(addon->settingCount);
-    for (uint32_t i = 0; i < addon->settingCount; ++i)
-        std::copy_n(addon->settings[i].defaultValue, 4, settings[i].data());
-    settings[0][0] = detail;
-    if (settings.size() > 1)
-        settings[1][0] = gpu;
-
-    std::vector<uint8_t> picture(size_t(width) * height * 4);
-    // Drawing new noise for every frame would take longer than a frame, so each frame reads this from a place of its
-    // own instead.
-    constexpr size_t kGrainReach = 1 << 16;
-    std::vector<float> noise;
-    std::mt19937 random(1);
-    if (grain > 0)
-    {
-        std::normal_distribution<float> normal(0.0f, grain);
-        noise.resize(picture.size() + kGrainReach);
-        for (float& sample : noise)
-            sample = normal(random);
-    }
-    std::vector<std::vector<float>> closeness(total);
-    std::vector<float> lastMoving, last;
+    // The fence is Unishade's, which only counts up, so it goes on counting from one run to the next.
     uint64_t value = 0;
-    double callMs = 0, frameMs = 0, worstMs = 0, firstCallsMs = 0;
-    std::vector<double> frameTimes, frameTime(total);
-    int warmFrames = 0;
-    const auto start = Clock::now();
-    // The model takes seconds to load, so the picture stays where it starts until depth arrives, and five seconds more
-    // for depth to settle.
-    const int kWarm = 5 * fps;
-    for (int index = 0, tick = 0, warm = 0; index < total; ++tick)
+    for (int run = 0; run < repeat; ++run)
     {
-        std::this_thread::sleep_until(start + tick * std::chrono::microseconds(1000000 / fps));
-        if (tick > 60 * fps && warm < kWarm)
-            throw std::runtime_error("The add-on wrote no depth in a minute.");
-        const Layout& layout = layouts[index];
-        const Image& source = layout.second ? *other : image;
-        const float* frameNoise = grain > 0 ? &noise[random() % kGrainReach] : nullptr;
-        for (int y = 0; y < height; ++y)
-            for (int x = 0; x < width; ++x)
-            {
-                const uint8_t* from = &source.rgba[(size_t(y) * source.width + x + layout.offset) * 4];
-                if (layout.part >= 0 && partRect.Contains(x - layout.part, y))
+        if (repeat > 1)
+            std::printf("Run %d of %d\n", run + 1, repeat);
+        const auto loadStarted = Clock::now();
+        // With none for the add-on, frames go through without one, which is what Depth's figures are compared with.
+        HMODULE library = nullptr;
+        const UnishadeAddon* addon = nullptr;
+        void* instance = nullptr;
+        char error[512] = "";
+        if (module.filename() != L"none")
+        {
+            library = LoadLibraryW(module.c_str());
+            if (!library)
+                throw std::runtime_error("Could not load " + module.string() + ": error " + std::to_string(GetLastError()));
+            const auto getAddon = reinterpret_cast<UnishadeGetAddonFunction>(GetProcAddress(library, "UnishadeGetAddon"));
+            if (!getAddon)
+                throw std::runtime_error("The module is not an add-on.");
+            addon = getAddon();
+            UnishadeHost host{};
+            host.size = sizeof(host);
+            host.version = UNISHADE_API_VERSION;
+            host.unishade = "check";
+            host.folder = folder.c_str();
+            host.dataFolder = folder.c_str();
+            std::memcpy(host.adapter, &description.AdapterLuid, sizeof(LUID));
+            host.log = Log;
+            instance = addon->create(&host, error, sizeof(error));
+            if (!instance)
+                throw std::runtime_error(std::string("The add-on did not start: ") + error);
+        }
+        const double createMs = std::chrono::duration<double, std::milli>(Clock::now() - loadStarted).count();
+
+        std::vector<std::array<float, 4>> settings(addon ? addon->settingCount : 0);
+        for (size_t i = 0; i < settings.size(); ++i)
+            std::copy_n(addon->settings[i].defaultValue, 4, settings[i].data());
+        if (settings.size() > 1)
+            settings[1][0] = gpu;
+
+        std::vector<uint8_t> picture(size_t(width) * height * 4);
+        // Drawing new noise for every frame would take longer than a frame, so each frame reads this from a place of its
+        // own instead.
+        constexpr size_t kGrainReach = 1 << 16;
+        std::vector<float> noise;
+        std::mt19937 random(1);
+        if (grain > 0)
+        {
+            std::normal_distribution<float> normal(0.0f, grain);
+            noise.resize(picture.size() + kGrainReach);
+            for (float& sample : noise)
+                sample = normal(random);
+        }
+        std::vector<std::vector<float>> closeness(total);
+        std::vector<float> lastMoving, last, previous;
+        std::vector<char> updated(total);
+        double callMs = 0, frameMs = 0, worstMs = 0, firstCallsMs = 0;
+        std::vector<double> frameTimes, frameTime(total), loadTimes;
+        int warmFrames = 0;
+        const auto start = Clock::now();
+        // The model takes seconds to load, so the picture stays where it starts until depth arrives, and five seconds more
+        // for depth to settle.
+        const int kWarm = 5 * fps;
+        for (int index = 0, tick = 0, warm = 0; index < total; ++tick)
+        {
+            std::this_thread::sleep_until(start + tick * std::chrono::microseconds(1000000 / fps));
+            if (tick > 60 * fps && warm < kWarm)
+                throw std::runtime_error("The add-on wrote no depth in a minute.");
+            const Layout& layout = layouts[index];
+            const Image& source = layout.second ? *other : image;
+            const float* frameNoise = grain > 0 ? &noise[random() % kGrainReach] : nullptr;
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x)
                 {
-                    const int px = x - layout.part + (other->width - partRect.width) / 2;
-                    const int py = y - partRect.y + (other->height - partRect.height) / 2;
-                    from = &other->rgba[(size_t(py) * other->width + px) * 4];
-                }
-                uint8_t* to = &picture[(size_t(y) * width + x) * 4];
-                to[0] = from[2];
-                to[1] = from[1];
-                to[2] = from[0];
-                to[3] = 255;
-                if (frameNoise)
-                    for (int c = 0; c < 3; ++c)
-                        to[c] = static_cast<uint8_t>(std::clamp(std::lround(to[c] + frameNoise[(size_t(y) * width + x) * 4 + c]), 0l, 255l));
-            }
-        // Bars with a border and stripes like lettering, the same in every frame.
-        for (const Rect& rect : hudRects)
-            for (int y = rect.y; y < rect.y + rect.height; ++y)
-                for (int x = rect.x; x < rect.x + rect.width; ++x)
-                {
-                    const bool border = y < rect.y + 3 || y >= rect.y + rect.height - 3 || x < rect.x + 3 || x >= rect.x + rect.width - 3;
-                    const bool stripe = ((x - rect.x) / 4) % 2 == 0;
+                    const uint8_t* from = &source.rgba[(size_t(y) * source.width + x + layout.offset) * 4];
+                    if (layout.part >= 0 && partRect.Contains(x - layout.part, y))
+                    {
+                        const int px = x - layout.part + (other->width - partRect.width) / 2;
+                        const int py = y - partRect.y + (other->height - partRect.height) / 2;
+                        from = &other->rgba[(size_t(py) * other->width + px) * 4];
+                    }
                     uint8_t* to = &picture[(size_t(y) * width + x) * 4];
-                    to[0] = to[1] = to[2] = border ? 20 : stripe ? 240 : 60;
-                    if (!border && !stripe)
-                        to[2] = 200;
+                    to[0] = from[2];
+                    to[1] = from[1];
+                    to[2] = from[0];
+                    to[3] = 255;
+                    if (frameNoise)
+                        for (int c = 0; c < 3; ++c)
+                            to[c] = static_cast<uint8_t>(std::clamp(std::lround(to[c] + frameNoise[(size_t(y) * width + x) * 4 + c]), 0l, 255l));
                 }
-        context->UpdateSubresource(color.texture.get(), 0, nullptr, picture.data(), width * 4, 0);
-        winrt::check_hresult(context->Signal(fence.get(), ++value));
-        context->Flush();
+            // Bars with a border and stripes like lettering, the same in every frame.
+            for (const Rect& rect : hudRects)
+                for (int y = rect.y; y < rect.y + rect.height; ++y)
+                    for (int x = rect.x; x < rect.x + rect.width; ++x)
+                    {
+                        const bool border = y < rect.y + 3 || y >= rect.y + rect.height - 3 || x < rect.x + 3 || x >= rect.x + rect.width - 3;
+                        const bool stripe = ((x - rect.x) / 4) % 2 == 0;
+                        uint8_t* to = &picture[(size_t(y) * width + x) * 4];
+                        to[0] = to[1] = to[2] = border ? 20 : stripe ? 240 : 60;
+                        if (!border && !stripe)
+                            to[2] = 200;
+                    }
+            context->UpdateSubresource(color.texture.get(), 0, nullptr, picture.data(), width * 4, 0);
+            winrt::check_hresult(context->Signal(fence.get(), ++value));
+            context->Flush();
 
-        UnishadeFrame frame{};
-        frame.size = sizeof(frame);
-        frame.stage = UNISHADE_STAGE_BEFORE_EFFECTS;
-        frame.width = width;
-        frame.height = height;
-        frame.generation = 1;
-        // The picture only stops changing once it stops moving, unless its grain changes it.
-        frame.picture = grain > 0 ? static_cast<uint64_t>(tick) + 1 : static_cast<uint64_t>(std::min(index, frames - 1)) + 1;
-        frame.color = { color.handle.get(), UNISHADE_FORMAT_BGRA8 };
-        frame.depth = { depth.handle.get(), UNISHADE_FORMAT_R32_FLOAT };
-        frame.fence = fenceHandle.get();
-        frame.wait = value;
-        frame.signal = ++value;
-        frame.settings = reinterpret_cast<const float (*)[4]>(settings.data());
-        frame.sdrWhite = 1;
-        frame.time = std::chrono::duration<double>(Clock::now() - start).count();
-        const auto called = Clock::now();
-        if (!addon->frame(instance, &frame, error, sizeof(error)))
-            throw std::runtime_error(std::string("The add-on failed on a frame: ") + error);
-        const auto returned = Clock::now();
-        winrt::check_hresult(fence->SetEventOnCompletion(value, reached.get()));
-        if (WaitForSingleObject(reached.get(), 5000) != WAIT_OBJECT_0)
-            throw std::runtime_error("The add-on did not signal the fence.");
-        const double took = std::chrono::duration<double, std::milli>(Clock::now() - called).count();
-        if (warm == kWarm)
-        {
-            callMs += std::chrono::duration<double, std::milli>(returned - called).count();
-            frameMs += took;
-            worstMs = std::max(worstMs, took);
-            frameTimes.push_back(took);
-            frameTime[index] = took;
-        }
-        else if (tick < 10)
-            firstCallsMs = std::max(firstCallsMs, took);
-
-        context->CopyResource(readable.get(), depth.texture.get());
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        winrt::check_hresult(context->Map(readable.get(), 0, D3D11_MAP_READ, 0, &mapped));
-        std::vector<float> values(size_t(width) * height);
-        for (int y = 0; y < height; ++y)
-            std::memcpy(&values[size_t(y) * width], static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch, size_t(width) * 4);
-        context->Unmap(readable.get(), 0);
-        if (warm < kWarm)
-        {
-            if (warm || *std::min_element(values.begin(), values.end()) < 1)
-                ++warm;
-            ++warmFrames;
-            continue;
-        }
-        closeness[index] = Closeness(values);
-        if (index == frames - 1)
-            lastMoving = values;
-        if (index == total - 1)
-            last = values;
-        ++index;
-    }
-    addon->destroy(instance);
-    FreeLibrary(library);
-
-    // Where a pixel of frame i shows in frame j, or -1 where it does not. Only the part or the picture moves, and only
-    // sideways.
-    const auto where = [&](int i, int j, int x, int y) {
-        if (inHud(x, y))
-            return -1;
-        const Layout& a = layouts[i];
-        const Layout& b = layouts[j];
-        int to = x;
-        if (a.part >= 0)
-        {
-            if (partRect.Contains(x - a.part, y))
-                to = x - a.part + b.part;
-            else if (partRect.Contains(x - b.part, y))
-                return -1;
-        }
-        else
-        {
-            if (a.second != b.second)
-                return -1;
-            to = x + a.offset - b.offset;
-        }
-        return to >= 0 && to < width && !inHud(to, y) ? to : -1;
-    };
-    // The background pixels of frame i that the part covered in one of the kWake frames before.
-    const auto uncovered = [&](int i, int x, int y) {
-        const Layout& a = layouts[i];
-        if (a.part < 0 || partRect.Contains(x - a.part, y))
-            return false;
-        for (int k = 1; k <= kWake && i - k >= 0; ++k)
-            if (partRect.Contains(x - layouts[i - k].part, y))
-                return true;
-        return false;
-    };
-    // The mean difference between frame i's closeness and frame j's where i's pixels show in j, as a share of j's mean
-    // there, so it says the same whatever the closeness is measured against. And the middle one of the ratios, which is
-    // 1 when depth as a whole is the same in both. Only the pixels select takes count.
-    struct Comparison
-    {
-        double difference = 0;
-        double scale = 0;
-        size_t pixels = 0;
-    };
-    const auto compare = [&](int i, int j, auto select) {
-        double sum = 0, mean = 0;
-        std::vector<float> ratios;
-        Comparison result;
-        for (int y = 0; y < height; ++y)
-            for (int x = 0; x < width; ++x)
+            // A game or capture switch makes Unishade's images again, which a new generation says, and Detail can change
+            // while depth is being estimated. Both make the result in flight stale.
+            const bool measured = warm == kWarm;
+            if (settings.size() > 0)
+                settings[0][0] = measured && detailAt >= 0 && index >= detailAt ? laterDetail : detail;
+            UnishadeFrame frame{};
+            frame.size = sizeof(frame);
+            frame.stage = UNISHADE_STAGE_BEFORE_EFFECTS;
+            frame.width = width;
+            frame.height = height;
+            frame.generation = measured && generationAt >= 0 && index >= generationAt ? 2 : 1;
+            // The picture only stops changing once it stops moving, unless its grain changes it.
+            frame.picture = grain > 0 ? static_cast<uint64_t>(tick) + 1 : static_cast<uint64_t>(std::min(index, frames - 1)) + 1;
+            frame.color = { color.handle.get(), UNISHADE_FORMAT_BGRA8 };
+            frame.depth = { depth.handle.get(), UNISHADE_FORMAT_R32_FLOAT };
+            frame.fence = fenceHandle.get();
+            frame.wait = value;
+            frame.signal = ++value;
+            frame.settings = reinterpret_cast<const float (*)[4]>(settings.data());
+            frame.sdrWhite = 1;
+            frame.time = std::chrono::duration<double>(Clock::now() - start).count();
+            // The game's own work for the frame, on a device of its own as a game's is, timed until its card is done.
+            if (load)
             {
-                if (!select(x, y))
-                    continue;
-                const int to = where(i, j, x, y);
-                if (to < 0)
-                    continue;
-                const float a = closeness[i][size_t(y) * width + x], b = closeness[j][size_t(y) * width + to];
-                sum += std::abs(a - b);
-                mean += b;
-                ++result.pixels;
-                if (x % 4 == 0 && y % 4 == 0)
-                    ratios.push_back(a / b);
+                const double loadTook = load->Run();
+                if (warm == kWarm)
+                    loadTimes.push_back(loadTook);
             }
-        result.difference = mean > 0 ? sum / mean : 0;
-        if (!ratios.empty())
-        {
-            std::nth_element(ratios.begin(), ratios.begin() + ratios.size() / 2, ratios.end());
-            result.scale = std::abs(ratios[ratios.size() / 2] - 1);
-        }
-        return result;
-    };
-    const auto all = [](int, int) { return true; };
-    // How many pixels frame i's depth trails its picture by, along the motion: the shift of the rest frame's depth, as
-    // a whole brought to the same scale, that matches it best. The moving part is seen differently against each part
-    // of the background, so this is only measured on a pan.
-    const int direction = partFile ? (scroll < 0 ? -1 : 1) : (scroll < 0 ? 1 : -1);
-    // Far enough for depth a few hundred milliseconds old on a pan of a few pixels a frame. A shift at the edge of it says
-    // only that depth trailed by that much or more, so those frames are counted.
-    constexpr int kReach = 128;
-    const auto trail = [&](int i) {
-        std::optional<double> best;
-        int bestShift = 0;
-        for (int shift = -kReach; shift <= kReach; ++shift)
-        {
-            double a = 0, b = 0;
-            std::vector<std::pair<float, float>> pairs;
-            for (int y = 0; y < height; y += 4)
-                for (int x = 0; x < width; x += 4)
-                {
-                    if (partFile && !partRect.Contains(x - layouts[i].part, y))
-                        continue;
-                    const int at = where(i, total - 1, x, y);
-                    if (at < 0 || at + shift < 0 || at + shift >= width)
-                        continue;
-                    pairs.emplace_back(closeness[i][size_t(y) * width + x], closeness[total - 1][size_t(y) * width + at + shift]);
-                    a += pairs.back().first;
-                    b += pairs.back().second;
-                }
-            if (pairs.empty() || b <= 0)
+            const auto called = Clock::now();
+            if (!addon)
+                winrt::check_hresult(context->Signal(fence.get(), frame.signal));
+            else if (!addon->frame(instance, &frame, error, sizeof(error)))
+                throw std::runtime_error(std::string("The add-on failed on a frame: ") + error);
+            const auto returned = Clock::now();
+            winrt::check_hresult(fence->SetEventOnCompletion(value, reached.get()));
+            if (WaitForSingleObject(reached.get(), 5000) != WAIT_OBJECT_0)
+                throw std::runtime_error("The add-on did not signal the fence.");
+            const double took = std::chrono::duration<double, std::milli>(Clock::now() - called).count();
+            if (warm == kWarm)
+            {
+                callMs += std::chrono::duration<double, std::milli>(returned - called).count();
+                frameMs += took;
+                worstMs = std::max(worstMs, took);
+                frameTimes.push_back(took);
+                frameTime[index] = took;
+            }
+            else if (tick < 10)
+                firstCallsMs = std::max(firstCallsMs, took);
+            // Reading depth back makes the graphics card finish everything first, which would be timed with the next frame.
+            // Performance runs only read it until depth arrives, which is not timed.
+            if (performance && warm == kWarm)
+            {
+                ++index;
                 continue;
-            const double scale = a / b;
-            double sum = 0;
-            for (const auto& [here, there] : pairs)
-                sum += std::abs(here - scale * there);
-            const double difference = sum / a;
-            if (!best || difference < *best)
+            }
+
+            context->CopyResource(readable.get(), depth.texture.get());
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            winrt::check_hresult(context->Map(readable.get(), 0, D3D11_MAP_READ, 0, &mapped));
+            std::vector<float> values(size_t(width) * height);
+            for (int y = 0; y < height; ++y)
+                std::memcpy(&values[size_t(y) * width], static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch, size_t(width) * 4);
+            context->Unmap(readable.get(), 0);
+            if (warm < kWarm)
             {
-                best = difference;
-                bestShift = shift;
+                if (warm || !waitDepth || !addon || *std::min_element(values.begin(), values.end()) < 1)
+                    ++warm;
+                ++warmFrames;
+                continue;
+            }
+            closeness[index] = Closeness(values);
+            // A frame whose depth differs from the one before had a result made into DEPTH, which takes the graphics card
+            // longer than a frame without.
+            updated[index] = !previous.empty() && values != previous;
+            previous = values;
+            if (index == frames - 1)
+                lastMoving = values;
+            if (index == total - 1)
+                last = values;
+            ++index;
+        }
+        if (addon)
+        {
+            addon->destroy(instance);
+            FreeLibrary(library);
+        }
+
+        std::sort(frameTimes.begin(), frameTimes.end());
+        Result& result = results.emplace_back();
+        result.callMs = callMs / total;
+        result.frameMs = frameMs / total;
+        result.p99Ms = frameTimes[frameTimes.size() * 99 / 100];
+        result.medianMs = Percentile(frameTimes, 0.5);
+        result.p95Ms = Percentile(frameTimes, 0.95);
+        if (!loadTimes.empty())
+        {
+            result.loadMs = Mean(loadTimes);
+            result.loadMedianMs = Percentile(loadTimes, 0.5);
+            result.loadP95Ms = Percentile(loadTimes, 0.95);
+            result.loadP99Ms = Percentile(loadTimes, 0.99);
+            result.loadWorstMs = *std::max_element(loadTimes.begin(), loadTimes.end());
+            std::printf("The game's work took %.2f ms on average, %.2f ms in the middle, %.2f ms in 95%% of frames, %.2f ms in 99%% and %.2f ms "
+                        "at worst.\n",
+                        result.loadMs, result.loadMedianMs, result.loadP95Ms, result.loadP99Ms, result.loadWorstMs);
+        }
+        if (csvFile)
+        {
+            FILE* rows = nullptr;
+            _wfopen_s(&rows, csvFile, L"a");
+            if (rows)
+            {
+                std::fprintf(rows, "%ls,%d,%s,%.0f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.0f,%d\n", module.filename().c_str(), run + 1,
+                             performance ? "performance" : "quality", gpu, result.callMs, result.frameMs, result.medianMs, result.p95Ms,
+                             result.p99Ms, result.worstMs, result.loadMs, result.loadMedianMs, result.loadP95Ms, result.loadP99Ms,
+                             result.loadWorstMs, result.createMs, result.firstFrames);
+                std::fclose(rows);
             }
         }
-        return bestShift * direction;
-    };
-
-    // Depth takes a few estimates to follow the picture once it starts to move, so the first half of the moving frames
-    // does not count, and nor do the frames after a cut, which have figures of their own.
-    const int from = frames / 2;
-    const int to = cutFile ? std::min(frames, cutAt) : frames;
-    std::vector<double> flicker, pulse, late, off, wake, part, lag, resting, jumps;
-    // At rest, a second after the picture stops, depth should only change as much as grain makes it. A pixel that jumps
-    // by an edge's step from one frame to the next is one that went from one side of an edge to the other, which
-    // effects show as edges that crawl.
-    const int settled = frames + fps;
-    const auto jumped = [&](int i) {
-        size_t count = 0, pixels = 0;
-        for (int y = 0; y < height; ++y)
-            for (int x = 0; x < width; ++x)
-                if (!inHud(x, y))
-                {
-                    const float a = closeness[i][size_t(y) * width + x], b = closeness[i - 1][size_t(y) * width + x];
-                    count += std::abs(a - b) > kEdgeStep * std::max(a, b);
-                    ++pixels;
-                }
-        return pixels ? double(count) / pixels : 0;
-    };
-    FILE* csv = nullptr;
-    _wfopen_s(&csv, (output / "frames.csv").c_str(), L"w");
-    if (csv)
-        std::fprintf(csv, "frame,flicker,pulse,late,off,ms\n");
-    for (int index = 1; index < total; ++index)
-    {
-        const Comparison change = compare(index, index - 1, all);
-        const Comparison rest = compare(index, total - 1, all);
-        if (csv)
-            std::fprintf(csv, "%d,%.5f,%.5f,%.5f,%.5f,%.2f\n", index, change.difference, change.scale, rest.difference, rest.scale, frameTime[index]);
-        if (index > settled)
-        {
-            resting.push_back(change.difference);
-            jumps.push_back(jumped(index));
-        }
-        if (index < from || index >= to)
+        result.worstMs = worstMs;
+        result.createMs = createMs;
+        result.firstFrames = warmFrames - kWarm + 1;
+        // Only the frame's own path: the model runs apart from it, on the add-on's worker, and shows in how far depth trails.
+        std::printf("A frame took the add-on %.2f ms on the processor and %.2f ms until the graphics card was done with the frame's own work, %.2f ms "
+                    "in 99%% of frames and %.2f ms at worst. The model runs apart from that.\n",
+                    result.callMs, result.frameMs, result.p99Ms, result.worstMs);
+        std::printf("Starting took %.0f ms, the slowest of the first frames %.0f ms, and depth came after %d frames.\n", createMs, firstCallsMs,
+                    result.firstFrames);
+        if (performance)
             continue;
-        flicker.push_back(change.difference);
-        pulse.push_back(change.scale);
-        // Lag is found by matching against the frame at rest, which a long pan leaves far behind. Where less than half of
-        // the picture still overlaps it, the match says little, so those frames are left out.
-        if (!partFile && std::abs(layouts[index].offset - layouts[total - 1].offset) <= width / 2)
-            lag.push_back(trail(index));
-        if (rest.pixels)
         {
-            late.push_back(rest.difference);
-            off.push_back(rest.scale);
+            double with = 0, without = 0;
+            for (int index = 0; index < total; ++index)
+                (updated[index] ? with : without) += frameTime[index];
+            result.updates = static_cast<double>(std::count(updated.begin(), updated.end(), 1));
+            result.updatedMs = result.updates ? with / result.updates : 0;
+            result.otherMs = total > result.updates ? without / (total - result.updates) : 0;
+            std::printf("%.0f of the %d frames got a new result, which took the graphics card %.2f ms on average, and %.2f ms on the others.\n",
+                        result.updates, total, result.updatedMs, result.otherMs);
+        }
+
+        // Where a pixel of frame i shows in frame j, or -1 where it does not. Only the part or the picture moves, and only
+        // sideways.
+        const auto where = [&](int i, int j, int x, int y) {
+            if (inHud(x, y))
+                return -1;
+            const Layout& a = layouts[i];
+            const Layout& b = layouts[j];
+            int to = x;
+            if (a.part >= 0)
+            {
+                if (partRect.Contains(x - a.part, y))
+                    to = x - a.part + b.part;
+                else if (partRect.Contains(x - b.part, y))
+                    return -1;
+            }
+            else
+            {
+                if (a.second != b.second)
+                    return -1;
+                to = x + a.offset - b.offset;
+            }
+            return to >= 0 && to < width && !inHud(to, y) ? to : -1;
+        };
+        // The background pixels of frame i that the part covered in one of the kWake frames before.
+        const auto uncovered = [&](int i, int x, int y) {
+            const Layout& a = layouts[i];
+            if (a.part < 0 || partRect.Contains(x - a.part, y))
+                return false;
+            for (int k = 1; k <= kWake && i - k >= 0; ++k)
+                if (partRect.Contains(x - layouts[i - k].part, y))
+                    return true;
+            return false;
+        };
+        // The mean difference between frame i's closeness and frame j's where i's pixels show in j, as a share of j's mean
+        // there, so it says the same whatever the closeness is measured against. And the middle one of the ratios, which is
+        // 1 when depth as a whole is the same in both. Only the pixels select takes count.
+        struct Comparison
+        {
+            double difference = 0;
+            double scale = 0;
+            size_t pixels = 0;
+        };
+        const auto compare = [&](int i, int j, auto select) {
+            double sum = 0, mean = 0;
+            std::vector<float> ratios;
+            Comparison result;
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x)
+                {
+                    if (!select(x, y))
+                        continue;
+                    const int to = where(i, j, x, y);
+                    if (to < 0)
+                        continue;
+                    const float a = closeness[i][size_t(y) * width + x], b = closeness[j][size_t(y) * width + to];
+                    sum += std::abs(a - b);
+                    mean += b;
+                    ++result.pixels;
+                    if (x % 4 == 0 && y % 4 == 0)
+                        ratios.push_back(a / b);
+                }
+            result.difference = mean > 0 ? sum / mean : 0;
+            if (!ratios.empty())
+            {
+                std::nth_element(ratios.begin(), ratios.begin() + ratios.size() / 2, ratios.end());
+                result.scale = std::abs(ratios[ratios.size() / 2] - 1);
+            }
+            return result;
+        };
+        const auto all = [](int, int) { return true; };
+        // How many pixels frame i's depth trails its picture by, along the motion: the shift of the rest frame's depth, as
+        // a whole brought to the same scale, that matches it best. The moving part is seen differently against each part
+        // of the background, so this is only measured on a pan.
+        const int direction = partFile ? (scroll < 0 ? -1 : 1) : (scroll < 0 ? 1 : -1);
+        // Far enough for depth a few hundred milliseconds old on a pan of a few pixels a frame. A shift at the edge of it says
+        // only that depth trailed by that much or more, so those frames are counted.
+        constexpr int kReach = 128;
+        const auto trail = [&](int i) {
+            std::optional<double> best;
+            int bestShift = 0;
+            for (int shift = -kReach; shift <= kReach; ++shift)
+            {
+                double a = 0, b = 0;
+                std::vector<std::pair<float, float>> pairs;
+                for (int y = 0; y < height; y += 4)
+                    for (int x = 0; x < width; x += 4)
+                    {
+                        if (partFile && !partRect.Contains(x - layouts[i].part, y))
+                            continue;
+                        const int at = where(i, total - 1, x, y);
+                        if (at < 0 || at + shift < 0 || at + shift >= width)
+                            continue;
+                        pairs.emplace_back(closeness[i][size_t(y) * width + x], closeness[total - 1][size_t(y) * width + at + shift]);
+                        a += pairs.back().first;
+                        b += pairs.back().second;
+                    }
+                if (pairs.empty() || b <= 0)
+                    continue;
+                const double scale = a / b;
+                double sum = 0;
+                for (const auto& [here, there] : pairs)
+                    sum += std::abs(here - scale * there);
+                const double difference = sum / a;
+                if (!best || difference < *best)
+                {
+                    best = difference;
+                    bestShift = shift;
+                }
+            }
+            return bestShift * direction;
+        };
+
+        // Depth takes a few estimates to follow the picture once it starts to move, so the first half of the moving frames
+        // does not count, and nor do the frames after a cut, which have figures of their own.
+        const int from = frames / 2;
+        const int to = cutFile ? std::min(frames, cutAt) : frames;
+        std::vector<double> flicker, pulse, late, off, wake, part, lag, resting, jumps;
+        // At rest, a second after the picture stops, depth should only change as much as grain makes it. A pixel that jumps
+        // by an edge's step from one frame to the next is one that went from one side of an edge to the other, which
+        // effects show as edges that crawl.
+        const int settled = frames + fps;
+        const auto jumped = [&](int i) {
+            size_t count = 0, pixels = 0;
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x)
+                    if (!inHud(x, y))
+                    {
+                        const float a = closeness[i][size_t(y) * width + x], b = closeness[i - 1][size_t(y) * width + x];
+                        count += std::abs(a - b) > kEdgeStep * std::max(a, b);
+                        ++pixels;
+                    }
+            return pixels ? double(count) / pixels : 0;
+        };
+        FILE* csv = nullptr;
+        _wfopen_s(&csv, (output / "frames.csv").c_str(), L"w");
+        if (csv)
+            std::fprintf(csv, "frame,flicker,pulse,late,off,ms\n");
+        for (int index = 1; index < total; ++index)
+        {
+            const Comparison change = compare(index, index - 1, all);
+            const Comparison rest = compare(index, total - 1, all);
+            if (csv)
+                std::fprintf(csv, "%d,%.5f,%.5f,%.5f,%.5f,%.2f\n", index, change.difference, change.scale, rest.difference, rest.scale, frameTime[index]);
+            if (index > settled)
+            {
+                resting.push_back(change.difference);
+                jumps.push_back(jumped(index));
+            }
+            if (index < from || index >= to)
+                continue;
+            flicker.push_back(change.difference);
+            pulse.push_back(change.scale);
+            // Lag is found by matching against the frame at rest, which a long pan leaves far behind. Where less than half of
+            // the picture still overlaps it, the match says little, so those frames are left out.
+            if (!partFile && std::abs(layouts[index].offset - layouts[total - 1].offset) <= width / 2)
+                lag.push_back(trail(index));
+            if (rest.pixels)
+            {
+                late.push_back(rest.difference);
+                off.push_back(rest.scale);
+            }
+            if (partFile)
+            {
+                const Comparison opened = compare(index, total - 1, [&](int x, int y) { return uncovered(index, x, y); });
+                if (opened.pixels)
+                    wake.push_back(opened.difference);
+                part.push_back(compare(index, total - 1, [&](int x, int y) { return partRect.Contains(x - layouts[index].part, y); }).difference);
+            }
+        }
+        if (csv)
+            std::fclose(csv);
+        std::printf("Frame to frame, depth changed by %.3f%% on average while the picture moved (%.3f%% in the worst tenth of frames), and as a whole "
+                    "by %.3f%% (%.3f%%).\n",
+                    100 * Mean(flicker), 100 * Worst(flicker), 100 * Mean(pulse), 100 * Worst(pulse));
+        if (!late.empty())
+            std::printf("It was %.3f%% from the depth the picture came to rest at (%.3f%% at worst), and as a whole %.3f%% (%.3f%%).\n", 100 * Mean(late),
+                        100 * Worst(late), 100 * Mean(off), 100 * Worst(off));
+        if (!resting.empty())
+            std::printf("At rest, it changed by %.3f%% frame to frame (%.3f%%), and %.3f%% of pixels jumped by an edge's step (%.3f%%).\n",
+                        100 * Mean(resting), 100 * Worst(resting), 100 * Mean(jumps), 100 * Worst(jumps));
+        if (!lag.empty())
+        {
+            std::vector<double> sorted = lag;
+            std::sort(sorted.begin(), sorted.end());
+            const auto atReach = std::count_if(sorted.begin(), sorted.end(), [&](double value) { return std::abs(value) >= kReach; });
+            const double perFrame = std::max(1, std::abs(scroll));
+            result.lag = Mean(lag);
+            result.lagP95 = sorted[sorted.size() * 95 / 100];
+            std::printf("Depth trailed the picture by %.1f pixels on average, %.0f in the middle frame, %.0f in 95%% of frames and %.0f at most"
+                        " (%lld of %zu frames at the %d pixels measured). That is %.1f frames, or %.0f ms, on average.\n",
+                        Mean(lag), sorted[sorted.size() / 2], sorted[sorted.size() * 95 / 100], sorted.back(), static_cast<long long>(atReach), sorted.size(), kReach,
+                        Mean(lag) / perFrame, Mean(lag) / perFrame * 1000 / fps);
         }
         if (partFile)
+            std::printf("On the moving part it was %.3f%% from rest, and %.3f%% where the part had just uncovered the background.\n", 100 * Mean(part),
+                        100 * Mean(wake));
+        if (cutFile)
         {
-            const Comparison opened = compare(index, total - 1, [&](int x, int y) { return uncovered(index, x, y); });
-            if (opened.pixels)
-                wake.push_back(opened.difference);
-            part.push_back(compare(index, total - 1, [&](int x, int y) { return partRect.Contains(x - layouts[index].part, y); }).difference);
+            // How far from the new scene's rest depth each frame after the cut was, in groups of frames.
+            const int groups[][2] = { { 0, 5 }, { 5, 10 }, { 10, 20 }, { 20, 40 } };
+            std::printf("After the cut, depth was from rest");
+            const char* separator = " ";
+            for (const auto& group : groups)
+            {
+                std::vector<double> values;
+                for (int index = cutAt + group[0]; index < std::min(cutAt + group[1], frames); ++index)
+                    values.push_back(compare(index, total - 1, all).difference);
+                if (!values.empty())
+                    std::printf("%s%.3f%% in frames %d to %d", std::exchange(separator, ", "), 100 * Mean(values), group[0] + 1, group[1]);
+            }
+            std::printf(".\n");
         }
+        // The shape of depth and its pictures, of the last run only.
+        if (run + 1 < repeat)
+            continue;
+        Shape(lastMoving, width, height, "moving");
+        Shape(last, width, height, "still");
+        SaveDepth(lastMoving, width, height, output, "moving");
+        SaveDepth(last, width, height, output, "still");
     }
-    if (csv)
-        std::fclose(csv);
-    std::printf("Frame to frame, depth changed by %.3f%% on average while the picture moved (%.3f%% in the worst tenth of frames), and as a whole "
-                "by %.3f%% (%.3f%%).\n",
-                100 * Mean(flicker), 100 * Worst(flicker), 100 * Mean(pulse), 100 * Worst(pulse));
-    if (!late.empty())
-        std::printf("It was %.3f%% from the depth the picture came to rest at (%.3f%% at worst), and as a whole %.3f%% (%.3f%%).\n", 100 * Mean(late),
-                    100 * Worst(late), 100 * Mean(off), 100 * Worst(off));
-    if (!resting.empty())
-        std::printf("At rest, it changed by %.3f%% frame to frame (%.3f%%), and %.3f%% of pixels jumped by an edge's step (%.3f%%).\n",
-                    100 * Mean(resting), 100 * Worst(resting), 100 * Mean(jumps), 100 * Worst(jumps));
-    if (!lag.empty())
+    if (repeat > 1)
     {
-        std::vector<double> sorted = lag;
-        std::sort(sorted.begin(), sorted.end());
-        const auto atReach = std::count_if(sorted.begin(), sorted.end(), [&](double value) { return std::abs(value) >= kReach; });
-        const double perFrame = std::max(1, std::abs(scroll));
-        std::printf("Depth trailed the picture by %.1f pixels on average, %.0f in the middle frame, %.0f in 95%% of frames and %.0f at most"
-                    " (%lld of %zu frames at the %d pixels measured). That is %.1f frames, or %.0f ms, on average.\n",
-                    Mean(lag), sorted[sorted.size() / 2], sorted[sorted.size() * 95 / 100], sorted.back(), static_cast<long long>(atReach), sorted.size(), kReach,
-                    Mean(lag) / perFrame, Mean(lag) / perFrame * 1000 / fps);
-    }
-    if (partFile)
-        std::printf("On the moving part it was %.3f%% from rest, and %.3f%% where the part had just uncovered the background.\n", 100 * Mean(part),
-                    100 * Mean(wake));
-    if (cutFile)
-    {
-        // How far from the new scene's rest depth each frame after the cut was, in groups of frames.
-        const int groups[][2] = { { 0, 5 }, { 5, 10 }, { 10, 20 }, { 20, 40 } };
-        std::printf("After the cut, depth was from rest");
-        const char* separator = " ";
-        for (const auto& group : groups)
-        {
+        std::printf("Over %d runs, as the mean, the lowest, the highest and the standard deviation:\n", repeat);
+        const auto summary = [&](const char* name, double Result::*field) {
             std::vector<double> values;
-            for (int index = cutAt + group[0]; index < std::min(cutAt + group[1], frames); ++index)
-                values.push_back(compare(index, total - 1, all).difference);
-            if (!values.empty())
-                std::printf("%s%.3f%% in frames %d to %d", std::exchange(separator, ", "), 100 * Mean(values), group[0] + 1, group[1]);
+            for (const Result& each : results)
+                values.push_back(each.*field);
+            const double mean = Mean(values);
+            double spread = 0;
+            for (double value : values)
+                spread += (value - mean) * (value - mean);
+            std::printf("  %s: %.2f, %.2f, %.2f, %.2f\n", name, mean, *std::min_element(values.begin(), values.end()),
+                        *std::max_element(values.begin(), values.end()), std::sqrt(spread / std::max<size_t>(1, values.size() - 1)));
+        };
+        summary("processor ms a frame", &Result::callMs);
+        summary("graphics card ms a frame", &Result::frameMs);
+        summary("median ms", &Result::medianMs);
+        summary("95th percentile ms", &Result::p95Ms);
+        summary("99th percentile ms", &Result::p99Ms);
+        summary("worst ms", &Result::worstMs);
+        if (load)
+        {
+            summary("game's work, ms", &Result::loadMs);
+            summary("game's work, median ms", &Result::loadMedianMs);
+            summary("game's work, 95th percentile ms", &Result::loadP95Ms);
+            summary("game's work, 99th percentile ms", &Result::loadP99Ms);
+            summary("game's work, worst ms", &Result::loadWorstMs);
         }
-        std::printf(".\n");
+        if (!performance)
+        {
+            summary("ms on frames with a new result", &Result::updatedMs);
+            summary("ms on other frames", &Result::otherMs);
+            summary("frames with a new result", &Result::updates);
+            summary("pixels depth trailed by", &Result::lag);
+            summary("pixels in 95% of frames", &Result::lagP95);
+        }
     }
-    std::sort(frameTimes.begin(), frameTimes.end());
-    // Only the frame's own path: the model runs apart from it, on the add-on's worker, and shows in how far depth trails.
-    std::printf("A frame took the add-on %.2f ms on the processor and %.2f ms until the graphics card was done with the frame's own work, %.2f ms "
-                "in 99%% of frames and %.2f ms at worst. The model runs apart from that.\n",
-                callMs / total, frameMs / total, frameTimes[frameTimes.size() * 99 / 100], worstMs);
-    std::printf("Starting took %.0f ms, the slowest of the first frames %.0f ms, and depth came after %d frames.\n", createMs, firstCallsMs,
-                warmFrames - kWarm + 1);
-    Shape(lastMoving, width, height, "moving");
-    Shape(last, width, height, "still");
-    SaveDepth(lastMoving, width, height, output, "moving");
-    SaveDepth(last, width, height, output, "still");
     return 0;
 }
 } // namespace

@@ -57,7 +57,7 @@ if(WIN32)
     target_include_directories(depth_check PRIVATE addons "${STB_DIR}")
     target_compile_definitions(depth_check PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(depth_check PRIVATE /W4 /permissive- /EHsc)
-    target_link_libraries(depth_check PRIVATE d3d11 dxgi windowsapp)
+    target_link_libraries(depth_check PRIVATE d3d11 d3dcompiler dxgi windowsapp)
     add_dependencies(depth_check depth_addon)
 
     # A program that runs the motion estimator on pictures moved by known amounts and says how far off it is, built on
