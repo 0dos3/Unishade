@@ -1,0 +1,81 @@
+# Testing Depth on two graphics cards
+
+Depth can move its model to a second graphics card, such as the one built into the processor of a laptop that also has a dedicated one. So far that has only been checked on a computer with one card standing in for two, so these are the steps for someone with two real cards to measure it. Everything runs in `depth_check`, which loads the add-on as Unishade does, without a window and without a game. No game is touched.
+
+## What you need
+
+- Windows 10 or 11 with two graphics cards that both have DirectX 12, such as an Intel or AMD card built into the processor and an NVIDIA or AMD dedicated one.
+- A build of Unishade with the Depth add-on and `depth_check`:
+
+  ```powershell
+  cmake --build build --config Release --target depth_addon depth_check
+  ```
+
+- A folder holding `Depth.dll` from the build together with the files the add-on downloads: `onnxruntime.dll`, `DirectML.dll` and `depth-anything-v2-small.onnx`. Installing Depth from Unishade's Add-ons page puts them all in one folder.
+- A picture to run through it, such as `website\src\assets\shots\game-before.jpg`.
+
+While measuring, close games, video, browsers and anything else that uses a graphics card, keep a laptop plugged in, and keep the same power plan for every run. Measurements from runs that shared a card with other work can't be compared.
+
+## 1. Find out which card is which
+
+Run it once:
+
+```powershell
+build\Release\depth_check.exe <add-on folder>\Depth.dll <add-on folder> website\src\assets\shots\game-before.jpg out\cards --frames 10 --hold 10
+```
+
+The add-on writes a `Graphics card:` line for each card, with its name, its identity (vendor, device and subsystem), its LUID, its memory, whether it is built into the processor, and `Unishade draws with it` on the card `depth_check` draws with. `depth_check` draws with the first card Windows lists. If that is not the card you want the game on, set `depth_check.exe` to that card under Windows' graphics settings and check the line again. Note both cards' lines and driver versions.
+
+## 2. Measure where the model runs
+
+Each configuration runs five times in performance mode, which leaves depth unread so the frame times are the add-on's alone. Run them one after another, never two at once.
+
+```powershell
+$check = "build\Release\depth_check.exe"
+$folder = "<add-on folder>"
+$image = "website\src\assets\shots\game-before.jpg"
+$common = @("--mode", "performance", "--repeat", "5", "--frames", "300", "--scroll", "2", "--hold", "60", "--csv", "out\runs.csv")
+& $check none $folder $image out\none @common
+& $check "$folder\Depth.dll" $folder $image out\unishade --gpu 0 @common
+& $check "$folder\Depth.dll" $folder $image out\builtin --gpu 2 --other 1 @common
+& $check "$folder\Depth.dll" $folder $image out\dedicated --gpu 2 --other 2 @common
+& $check "$folder\Depth.dll" $folder $image out\auto --gpu 1 @common
+```
+
+`--gpu` is Run the model on: 0 for Unishade's card, 1 for another card when it keeps up, 2 for another card. `--other` is Other graphics card: 1 for the one built into the processor, 2 for a dedicated one. A configuration whose card isn't there says so in the log and keeps the model on Unishade's card.
+
+Then the same with work like a game's on Unishade's card before every frame, which shows how much Depth holds a game up. `--load 8` sizes that work to take 8 ms alone:
+
+```powershell
+& $check none $folder $image out\load-none --load 8 @common
+& $check "$folder\Depth.dll" $folder $image out\load-unishade --gpu 0 --load 8 @common
+& $check "$folder\Depth.dll" $folder $image out\load-builtin --gpu 2 --other 1 --load 8 @common
+```
+
+To repeat the whole set in a rotating order, so that heat and clock changes fall on every configuration alike, run the set again with the lines in another order. Five sets give the spread from run to run.
+
+## 3. Check how it fails
+
+These make the add-on act out a failure, as `depth_fault.h` describes, and are only simulations of one:
+
+```powershell
+$env:UNISHADE_DEPTH_FAULT = "other-removed@4"
+& $check "$folder\Depth.dll" $folder $image out\removed --gpu 2 --other 1 --frames 120 --hold 600
+$env:UNISHADE_DEPTH_FAULT = "other-hang@4"
+& $check "$folder\Depth.dll" $folder $image out\hang --gpu 2 --other 1 --frames 120 --hold 600 --wait-depth 0
+$env:UNISHADE_DEPTH_FAULT = "other-late@4:2000"
+& $check "$folder\Depth.dll" $folder $image out\late --gpu 2 --other 1 --frames 120 --hold 600
+Remove-Item Env:UNISHADE_DEPTH_FAULT
+```
+
+After `other-removed`, the log should say the device was released and the model loaded again. After `other-hang`, it should say the model went back to Unishade's card and, at the end, that work was left to the system. After `other-late`, the late result should still become depth.
+
+A real failure of the other card can only be made by hand, and changes the system, so do it only on a computer you may change: start a run with `--hold 3000` and, while it holds, disable the other card in Device Manager, then enable it again after it ends. Note what the log says, and whether `depth_check` ended on its own.
+
+## 4. What to send
+
+- `out\runs.csv` and every `out\*\frames.csv`.
+- The console output of each run, which holds the add-on's log, including the summary it writes when it stops.
+- Both cards' `Graphics card:` lines, their driver versions and whether the computer is a laptop.
+
+The logs hold the cards' names and identities and nothing about you or your files.
