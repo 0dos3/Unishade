@@ -30,6 +30,8 @@ The first time the model runs on a card with a driver, the add-on times it with 
 
 `$env:UNISHADE_DEPTH_PIPELINE = "1"` tries an experimental schedule on Unishade's card: the next estimate is handed over just before the one in flight is expected to be done, so the model starts on it without waiting for the next frame to notice. `"2"` hands it over as soon as possible instead, which keeps the model busier but starts it from an older frame. The log says how many estimates went that way, and `from the request to the model's card starting on the input` shows how long they waited.
 
+`$env:UNISHADE_DEPTH_MOTION = "1"` tries an experimental way to keep depth in step with a moving picture. Between estimates, the add-on finds how far the whole picture has moved since the frame the last estimate came from, and moves that depth by the same amount. It only follows motion of the whole picture, such as a camera pan, and leaves depth where it was after a scene cut or on a picture without detail. With `--scroll`, `Depth trailed` in the summary shows how far depth was behind the picture. It costs about half a millisecond of Unishade's card each frame.
+
 ## 2. Measure where the model runs
 
 Each configuration runs five times in performance mode, which leaves depth unread so the frame times are the add-on's alone. Run them one after another, never two at once.

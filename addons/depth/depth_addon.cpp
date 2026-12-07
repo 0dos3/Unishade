@@ -69,6 +69,7 @@ cbuffer Sizes : register(b0)
     uint2 ModelSize;  // of the model's input and output
     uint InputWidth;  // values in a row of the input texture
     uint OutputWidth; // and of the output texture
+    uint2 LumaSize;   // of the luminance motion is found from, an eighth of the source's
 };
 Texture2D<float4> Source : register(t0);
 Texture2D<float> Result : register(t1);
@@ -246,9 +247,154 @@ void Upsample(uint3 id : SV_DispatchThreadID)
         }
     Depth[id.xy] = StoredDepth(sum / weights);
 }
+// Only with UNISHADE_DEPTH_MOTION=1, for testing: Upsample writes the anchor, depth made from an older frame, and every
+// frame Luma, Search and Pick find how far the whole picture moved since that frame, and Reproject moves the anchor by
+// that much into DEPTH.
+Texture2D<float> AnchorLuma : register(t4);
+Texture2D<float> CurrentLuma : register(t5);
+StructuredBuffer<float4> Motion : register(t6);
+Texture2D<float> Anchor : register(t7);
+RWTexture2D<float> LumaTarget : register(u5);
+RWStructuredBuffer<uint> Scores : register(u6);
+RWStructuredBuffer<float4> MotionTarget : register(u7);
+
+// How far, in luminance pixels, the search looks each way: an eighth of the frame's size, so 96 of a frame's pixels.
+static const int SearchRadius = 12;
+static const uint SearchWidth = uint(2 * SearchRadius + 1);
+
+// The source's luminance, box-filtered down to LumaSize.
+[numthreads(16, 16, 1)]
+void Luma(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= LumaSize))
+        return;
+    uint2 begin = id.xy * SourceSize / LumaSize;
+    uint2 end = max((id.xy + 1) * SourceSize / LumaSize, begin + 1);
+    float sum = 0;
+    for (uint y = begin.y; y < end.y; ++y)
+        for (uint x = begin.x; x < end.x; ++x)
+            sum += dot(Source.Load(int3(x, y, 0)).rgb, float3(0.2126, 0.7152, 0.0722));
+    LumaTarget[id.xy] = sum / ((end.x - begin.x) * (end.y - begin.y));
+}
+
+groupshared float Sums[256];
+groupshared float Pairs[256];
+
+// How well the picture now matches the anchor's picture moved by one shift, a group for each: the mean difference of
+// their luminance where they overlap, so a pixel of the picture now at p matches the anchor's at p plus the shift. A
+// shift that leaves less than half of the picture to compare is no match.
+[numthreads(256, 1, 1)]
+void Search(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    int2 shift = int2(group.x % SearchWidth, group.x / SearchWidth) - SearchRadius;
+    uint count = LumaSize.x * LumaSize.y;
+    float sum = 0;
+    float pairs = 0;
+    for (uint i = thread; i < count; i += 256)
+    {
+        int2 at = int2(i % LumaSize.x, i / LumaSize.x);
+        int2 from = at + shift;
+        if (all(from >= 0) && all(from < int2(LumaSize)))
+        {
+            sum += abs(CurrentLuma.Load(int3(at, 0)) - AnchorLuma.Load(int3(from, 0)));
+            pairs += 1;
+        }
+    }
+    Sums[thread] = sum;
+    Pairs[thread] = pairs;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint step = 128; step > 0; step >>= 1)
+    {
+        if (thread < step)
+        {
+            Sums[thread] += Sums[thread + step];
+            Pairs[thread] += Pairs[thread + step];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (thread == 0)
+        Scores[group.x] = asuint(Pairs[0] * 2 >= float(count) ? Sums[0] / Pairs[0] : 1e9);
+}
+
+groupshared float Best[1024];
+groupshared uint BestAt[1024];
+groupshared float Total[1024];
+groupshared float Counted[1024];
+
+float Score(int2 at)
+{
+    return asfloat(Scores[at.y * SearchWidth + at.x]);
+}
+
+// Picks the shift that matched best, to a fraction of a luminance pixel from the scores beside it, in the frame's
+// pixels. It is only trusted when it matched well and clearly better than the shifts on average, which a scene cut or
+// a picture without detail does not: Motion[0] then says so in z, and w keeps the best score.
+[numthreads(1024, 1, 1)]
+void Pick(uint thread : SV_GroupIndex)
+{
+    float score = thread < SearchWidth * SearchWidth ? asfloat(Scores[thread]) : 1e9;
+    Best[thread] = score;
+    BestAt[thread] = thread;
+    Total[thread] = score < 1e8 ? score : 0;
+    Counted[thread] = score < 1e8 ? 1 : 0;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint step = 512; step > 0; step >>= 1)
+    {
+        if (thread < step)
+        {
+            if (Best[thread + step] < Best[thread])
+            {
+                Best[thread] = Best[thread + step];
+                BestAt[thread] = BestAt[thread + step];
+            }
+            Total[thread] += Total[thread + step];
+            Counted[thread] += Counted[thread + step];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (thread != 0)
+        return;
+    int2 at = int2(BestAt[0] % SearchWidth, BestAt[0] / SearchWidth);
+    float best = Best[0];
+    float2 fraction = 0;
+    if (at.x > 0 && at.x < int(SearchWidth) - 1)
+    {
+        float left = Score(at - int2(1, 0));
+        float right = Score(at + int2(1, 0));
+        float bend = left - 2 * best + right;
+        fraction.x = bend > 0 ? clamp(0.5 * (left - right) / bend, -0.5, 0.5) : 0;
+    }
+    if (at.y > 0 && at.y < int(SearchWidth) - 1)
+    {
+        float up = Score(at - int2(0, 1));
+        float down = Score(at + int2(0, 1));
+        float bend = up - 2 * best + down;
+        fraction.y = bend > 0 ? clamp(0.5 * (up - down) / bend, -0.5, 0.5) : 0;
+    }
+    float mean = Counted[0] > 0 ? Total[0] / Counted[0] : 0;
+    bool trusted = best < 0.08 && best < 0.5 * mean;
+    float2 shift = (float2(at - SearchRadius) + fraction) * float2(SourceSize) / float2(LumaSize);
+    MotionTarget[0] = float4(shift, trusted ? 1 : 0, best);
+}
+
+// DEPTH for the frame now: the anchor moved by how far the picture moved since the anchor's frame. Where the motion is
+// not trusted, or the moved place falls outside the anchor, as where something came into view, the anchor stays as it
+// was there, which is the depth Depth shows without this.
+[numthreads(16, 16, 1)]
+void Reproject(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= SourceSize))
+        return;
+    float4 motion = Motion[0];
+    int2 from = int2(id.xy) + int2(round(motion.xy));
+    bool inside = motion.z > 0 && all(from >= 0) && all(from < int2(SourceSize));
+    Depth[id.xy] = Anchor.Load(int3(inside ? from : int2(id.xy), 0));
+}
 )";
 
-constexpr const char* kEntryPoints[] = { "Preprocess", "Peak", "Smooth", "Upsample" };
+constexpr const char* kEntryPoints[] = { "Preprocess", "Peak", "Smooth", "Upsample", "Luma", "Search", "Pick", "Reproject" };
+// The shifts Search tries, as its SearchWidth squared.
+constexpr UINT kShifts = 25 * 25;
 
 // What Depth measures. The stages on a graphics card come from timestamps on that card's queue, read once the work is
 // done, so measuring never waits. Each is the time between two timestamps on one queue, since queues and cards each
@@ -570,7 +716,8 @@ private:
     void Request(uint64_t value, size_t slot = 0);
     uint64_t Prepare(ID3D11Texture2D* source, size_t slot);
     void QueueNext(ID3D11Texture2D* source, uint64_t picture, const D3D11_TEXTURE2D_DESC& desc, int longest);
-    void Dispatch(size_t shader, std::array<ID3D11ShaderResourceView*, 4> views, std::array<ID3D11UnorderedAccessView*, 5> targets, UINT x, UINT y);
+    void Dispatch(size_t shader, std::array<ID3D11ShaderResourceView*, 8> views, std::array<ID3D11UnorderedAccessView*, 8> targets, UINT x, UINT y);
+    void Track(ID3D11Texture2D* source);
     void Open(const UnishadeFrame& frame);
     void Update(ID3D11Texture2D* source, uint64_t picture, int size, GpuChoice choice, double limitMs);
     void WatchStall();
@@ -676,7 +823,25 @@ private:
         HANDLE outputHandle = nullptr;
     };
     std::array<Slot, 2> slots;
-    winrt::com_ptr<ID3D11Buffer> keys;
+    // Only with UNISHADE_DEPTH_MOTION=1, a prototype for testing: depth from the last estimate, the anchor, is moved every
+    // frame by how far the whole picture moved since the frame it was estimated from, as the shaders' Reproject says.
+    bool motion = false;
+    bool anchorReady = false; // whether the anchor holds depth for these images
+    UINT lumaWidth = 0;
+    UINT lumaHeight = 0;
+    winrt::com_ptr<ID3D11Texture2D> anchor;
+    winrt::com_ptr<ID3D11UnorderedAccessView> anchorTarget;
+    winrt::com_ptr<ID3D11ShaderResourceView> anchorView;
+    std::array<winrt::com_ptr<ID3D11Texture2D>, 2> lumas; // of the anchor's frame and of the frame now
+    std::array<winrt::com_ptr<ID3D11UnorderedAccessView>, 2> lumaTargets;
+    std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 2> lumaViews;
+    winrt::com_ptr<ID3D11Buffer> scores;
+    winrt::com_ptr<ID3D11UnorderedAccessView> scoresTarget;
+    winrt::com_ptr<ID3D11Buffer> motionBuffer;
+    winrt::com_ptr<ID3D11UnorderedAccessView> motionTarget;
+    winrt::com_ptr<ID3D11ShaderResourceView> motionView;
+    winrt::com_ptr<ID3D11Texture2D> currentCopy;
+    winrt::com_ptr<ID3D11ShaderResourceView> currentView;    winrt::com_ptr<ID3D11Buffer> keys;
     winrt::com_ptr<ID3D11UnorderedAccessView> keysTarget;
     winrt::com_ptr<ID3D11Buffer> state;
     winrt::com_ptr<ID3D11UnorderedAccessView> stateTarget;
@@ -953,6 +1118,12 @@ Depth::Depth(const UnishadeHost& unishade) : host(unishade), directory(Wide(unis
     if (!timing)
         Log(UNISHADE_LOG_INFO, "UNISHADE_DEPTH_TIMING is 0, so Depth does not time its stages.");
     CreateFrameTimers();
+    // A prototype: depth follows the picture's motion between estimates, as Track says.
+    if (char on[2] = ""; GetEnvironmentVariableA("UNISHADE_DEPTH_MOTION", on, sizeof(on)) == 1 && on[0] == '1')
+    {
+        motion = true;
+        Log(UNISHADE_LOG_INFO, "UNISHADE_DEPTH_MOTION is 1, so depth follows how far the whole picture moved since its estimate, for testing.");
+    }
     // Experimental: the next estimate waits behind the one in flight on Unishade's card, as QueueNext says.
     if (char mode[2] = ""; GetEnvironmentVariableA("UNISHADE_DEPTH_PIPELINE", mode, sizeof(mode)) == 1 && (mode[0] == '1' || mode[0] == '2'))
     {
@@ -2262,8 +2433,8 @@ void Depth::Request(uint64_t value, size_t slot)
     SetEvent(request);
 }
 
-// Runs a shader with views in their registers, t0 to t3 and u0 to u4, and unbinds them after.
-void Depth::Dispatch(size_t shader, std::array<ID3D11ShaderResourceView*, 4> views, std::array<ID3D11UnorderedAccessView*, 5> targets, UINT x, UINT y)
+// Runs a shader with views in their registers, t0 to t7 and u0 to u7, and unbinds them after.
+void Depth::Dispatch(size_t shader, std::array<ID3D11ShaderResourceView*, 8> views, std::array<ID3D11UnorderedAccessView*, 8> targets, UINT x, UINT y)
 {
     ID3D11Buffer* constants[] = { sizes.get() };
     context->CSSetShader(shaders[shader].get(), nullptr, 0);
@@ -2285,6 +2456,20 @@ void Depth::ReleaseShared()
     state = nullptr;
     keysTarget = nullptr;
     keys = nullptr;
+    anchorReady = false;
+    anchorView = nullptr;
+    anchorTarget = nullptr;
+    anchor = nullptr;
+    lumaViews = {};
+    lumaTargets = {};
+    lumas = {};
+    scoresTarget = nullptr;
+    scores = nullptr;
+    motionView = nullptr;
+    motionTarget = nullptr;
+    motionBuffer = nullptr;
+    currentView = nullptr;
+    currentCopy = nullptr;
     for (Slot& slot : slots)
     {
         slot.outputView = nullptr;
@@ -2412,8 +2597,60 @@ void Depth::CreateShared()
 
     const float farPlane[4] = { 1, 1, 1, 1 };
     context->ClearUnorderedAccessViewFloat(depthTarget.get(), farPlane);
+    lumaWidth = std::max(sourceWidth / 8, 1u);
+    lumaHeight = std::max(sourceHeight / 8, 1u);
+    anchorReady = false;
+    if (motion)
+    {
+        // The anchor has DEPTH's size and format, and the frame now is copied as each slot's is.
+        D3D11_TEXTURE2D_DESC anchorDesc{};
+        depth->GetDesc(&anchorDesc);
+        anchorDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        anchorDesc.MiscFlags = 0;
+        anchorDesc.MipLevels = 1;
+        anchorDesc.ArraySize = 1;
+        anchorDesc.SampleDesc = { 1, 0 };
+        anchorDesc.Usage = D3D11_USAGE_DEFAULT;
+        anchorDesc.CPUAccessFlags = 0;
+        winrt::check_hresult(device->CreateTexture2D(&anchorDesc, nullptr, anchor.put()));
+        winrt::check_hresult(device->CreateUnorderedAccessView(anchor.get(), nullptr, anchorTarget.put()));
+        winrt::check_hresult(device->CreateShaderResourceView(anchor.get(), nullptr, anchorView.put()));
+        D3D11_TEXTURE2D_DESC lumaDesc{};
+        lumaDesc.Width = lumaWidth;
+        lumaDesc.Height = lumaHeight;
+        lumaDesc.MipLevels = 1;
+        lumaDesc.ArraySize = 1;
+        lumaDesc.Format = DXGI_FORMAT_R32_FLOAT;
+        lumaDesc.SampleDesc = { 1, 0 };
+        lumaDesc.Usage = D3D11_USAGE_DEFAULT;
+        lumaDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        for (size_t i = 0; i < lumas.size(); ++i)
+        {
+            winrt::check_hresult(device->CreateTexture2D(&lumaDesc, nullptr, lumas[i].put()));
+            winrt::check_hresult(device->CreateUnorderedAccessView(lumas[i].get(), nullptr, lumaTargets[i].put()));
+            winrt::check_hresult(device->CreateShaderResourceView(lumas[i].get(), nullptr, lumaViews[i].put()));
+        }
+        D3D11_BUFFER_DESC structured{};
+        structured.ByteWidth = kShifts * 4;
+        structured.Usage = D3D11_USAGE_DEFAULT;
+        structured.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        structured.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        structured.StructureByteStride = 4;
+        winrt::check_hresult(device->CreateBuffer(&structured, nullptr, scores.put()));
+        winrt::check_hresult(device->CreateUnorderedAccessView(scores.get(), nullptr, scoresTarget.put()));
+        structured.ByteWidth = 16;
+        structured.StructureByteStride = 16;
+        structured.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        winrt::check_hresult(device->CreateBuffer(&structured, nullptr, motionBuffer.put()));
+        winrt::check_hresult(device->CreateUnorderedAccessView(motionBuffer.get(), nullptr, motionTarget.put()));
+        winrt::check_hresult(device->CreateShaderResourceView(motionBuffer.get(), nullptr, motionView.put()));
+        D3D11_TEXTURE2D_DESC copy{};
+        slots[0].frameCopy->GetDesc(&copy);
+        winrt::check_hresult(device->CreateTexture2D(&copy, nullptr, currentCopy.put()));
+        winrt::check_hresult(device->CreateShaderResourceView(currentCopy.get(), nullptr, currentView.put()));
+    }
     const UINT values[8] = { sourceWidth, sourceHeight, static_cast<UINT>(width), static_cast<UINT>(height), kRowBytes / (halfInput ? 2 : 4),
-                             kRowBytes / (halfOutput ? 2 : 4) };
+                             kRowBytes / (halfOutput ? 2 : 4), lumaWidth, lumaHeight };
     context->UpdateSubresource(sizes.get(), 0, nullptr, values, 0, 0);
 }
 
@@ -2433,9 +2670,16 @@ void Depth::Publish()
     Stamp(kPeakEnd);
     Dispatch(2, {}, { nullptr, keysTarget.get(), stateTarget.get() }, 1, 1);
     Stamp(kSmoothEnd);
-    Dispatch(3, { slot.frameView.get(), slot.outputView.get(), stateView.get(), slot.guideView.get() }, { nullptr, nullptr, nullptr, depthTarget.get() },
-             (sourceWidth + 15) / 16, (sourceHeight + 15) / 16);
+    Dispatch(3, { slot.frameView.get(), slot.outputView.get(), stateView.get(), slot.guideView.get() },
+             { nullptr, nullptr, nullptr, motion ? anchorTarget.get() : depthTarget.get() }, (sourceWidth + 15) / 16, (sourceHeight + 15) / 16);
     Stamp(kUpsampleEnd);
+    if (motion)
+    {
+        // The luminance of the frame the anchor was estimated from, which Track finds the picture's motion against.
+        Dispatch(4, { slot.frameView.get() }, { nullptr, nullptr, nullptr, nullptr, nullptr, lumaTargets[0].get() }, (lumaWidth + 15) / 16,
+                 (lumaHeight + 15) / 16);
+        anchorReady = true;
+    }
     // Smooth's verdict goes to a free slot for CollectChecks. With none free, this one is not read; DEPTH already
     // followed the verdict either way.
     Check& check = checks[nextCheck];
@@ -2839,6 +3083,7 @@ void Depth::Open(const UnishadeFrame& frame)
     // DEPTH starts over at the far plane, so it has no frame until the next result, and the nearest point of other
     // images says nothing about these.
     publishedFrom = -1;
+    anchorReady = false;
     usableAt = -1;
     if (stateTarget)
     {
@@ -2884,6 +3129,8 @@ void Depth::Frame(const UnishadeFrame& frame)
     else
         lastFrameAt = at;
     Update(color.get(), frame.picture, LongestSide(frame), choice, frame.settings[kModelGpuWaitSetting][0]);
+    if (motion && anchorReady)
+        Track(color.get());
     EndFrameTimer();
     // Effects read DEPTH after this, so this is how far it trails the picture when they do: how long ago its picture was
     // last shown, which is none while it still is, however long ago depth was made, as in a still scene.
@@ -3131,6 +3378,20 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
     lastSeen = picture;
     Request(value, slot);
     lastInput = picture;
+}
+
+// Moves the anchor into DEPTH by how far the whole picture moved since the anchor's frame: the frame now is shrunk to
+// its luminance, compared with the anchor frame's at every shift Search tries, and Pick takes the best, all on the
+// graphics card, so nothing waits for it.
+void Depth::Track(ID3D11Texture2D* source)
+{
+    context->CopyResource(currentCopy.get(), source);
+    Dispatch(4, { currentView.get() }, { nullptr, nullptr, nullptr, nullptr, nullptr, lumaTargets[1].get() }, (lumaWidth + 15) / 16, (lumaHeight + 15) / 16);
+    Dispatch(5, { nullptr, nullptr, nullptr, nullptr, lumaViews[0].get(), lumaViews[1].get() }, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get() },
+             kShifts, 1);
+    Dispatch(6, {}, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get(), motionTarget.get() }, 1, 1);
+    Dispatch(7, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, motionView.get(), anchorView.get() }, { nullptr, nullptr, nullptr, depthTarget.get() },
+             (sourceWidth + 15) / 16, (sourceHeight + 15) / 16);
 }
 
 // Copies the frame into a slot and makes the model's input and the guide from it, and returns the fence value they are
