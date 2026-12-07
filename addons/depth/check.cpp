@@ -775,6 +775,9 @@ int Main(int argc, wchar_t** argv)
         result.p99Ms = frameTimes[frameTimes.size() * 99 / 100];
         result.medianMs = Percentile(frameTimes, 0.5);
         result.p95Ms = Percentile(frameTimes, 0.95);
+        result.worstMs = worstMs;
+        result.createMs = createMs;
+        result.firstFrames = warmFrames - kWarm + 1;
         if (!loadTimes.empty())
         {
             result.loadMs = Mean(loadTimes);
@@ -799,9 +802,6 @@ int Main(int argc, wchar_t** argv)
                 std::fclose(rows);
             }
         }
-        result.worstMs = worstMs;
-        result.createMs = createMs;
-        result.firstFrames = warmFrames - kWarm + 1;
         // Only the frame's own path: the model runs apart from it, on the add-on's worker, and shows in how far depth trails.
         std::printf("A frame took the add-on %.2f ms on the processor and %.2f ms until the graphics card was done with the frame's own work, %.2f ms "
                     "in 99%% of frames and %.2f ms at worst. The model runs apart from that.\n",
