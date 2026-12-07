@@ -1246,6 +1246,9 @@ private:
         HANDLE outputHandle = nullptr;
     };
     std::array<Slot, 2> slots;
+    // Only the experimental pipeline prepares an estimate while another is in flight, so without it the second slot's
+    // copies of the frame, the model's input and output and the guide are never made.
+    size_t SlotsInUse() const { return pipeline ? slots.size() : 1; }
     // Only with UNISHADE_DEPTH_MOTION, a prototype for testing: depth from the last estimate, the anchor, is moved every
     // frame by how far the whole picture moved since the frame it was estimated from, as the shaders' ReprojectWhole
     // says, and with blocks by how far each block of it moved, as Reproject says.
@@ -2835,7 +2838,7 @@ void Depth::Worker()
                 if (engine->boundVersion != version)
                 {
                     inputTextures = outputTextures = {};
-                    for (size_t slot = 0; slot < slots.size(); ++slot)
+                    for (size_t slot = 0; slot < SlotsInUse(); ++slot)
                     {
                         winrt::check_hresult(d3d12->OpenSharedHandle(slots[slot].inputHandle, IID_PPV_ARGS(inputTextures[slot].put())));
                         winrt::check_hresult(d3d12->OpenSharedHandle(slots[slot].outputHandle, IID_PPV_ARGS(outputTextures[slot].put())));
@@ -2993,8 +2996,9 @@ void Depth::Resize(const D3D11_TEXTURE2D_DESC& frame, int longest)
     copy.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     copy.CPUAccessFlags = 0;
     copy.MiscFlags = 0;
-    for (Slot& slot : slots)
+    for (size_t i = 0; i < SlotsInUse(); ++i)
     {
+        Slot& slot = slots[i];
         slot.frameCopy = nullptr;
         slot.frameView = nullptr;
         winrt::check_hresult(device->CreateTexture2D(&copy, nullptr, slot.frameCopy.put()));
@@ -3025,8 +3029,9 @@ void Depth::CreateSharedTexture(size_t count, bool half, UINT bind, winrt::com_p
 void Depth::CreateShared()
 {
     const size_t pixels = static_cast<size_t>(width) * height;
-    for (Slot& slot : slots)
+    for (size_t i = 0; i < SlotsInUse(); ++i)
     {
+        Slot& slot = slots[i];
         CreateSharedTexture(3 * pixels, halfInput, D3D11_BIND_UNORDERED_ACCESS, slot.input, slot.inputHandle);
         CreateSharedTexture(pixels, halfOutput, D3D11_BIND_SHADER_RESOURCE, slot.output, slot.outputHandle);
         winrt::check_hresult(device->CreateUnorderedAccessView(slot.input.get(), nullptr, slot.inputTarget.put()));
@@ -3074,8 +3079,9 @@ void Depth::CreateShared()
     desc.SampleDesc = { 1, 0 };
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-    for (Slot& slot : slots)
+    for (size_t i = 0; i < SlotsInUse(); ++i)
     {
+        Slot& slot = slots[i];
         winrt::check_hresult(device->CreateTexture2D(&desc, nullptr, slot.guide.put()));
         winrt::check_hresult(device->CreateUnorderedAccessView(slot.guide.get(), nullptr, slot.guideTarget.put()));
         winrt::check_hresult(device->CreateShaderResourceView(slot.guide.get(), nullptr, slot.guideView.put()));
@@ -4019,8 +4025,9 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
     if (!slots[0].input)
         CreateShared();
 
-    // Nothing is in flight, so either slot is free; taking turns keeps the order the same as with one waiting.
-    const size_t slot = 1 - jobSlot;
+    // Nothing is in flight, so either slot is free; with the pipeline, taking turns keeps the order the same as with
+    // one waiting.
+    const size_t slot = pipeline ? 1 - jobSlot : 0;
     const uint64_t value = Prepare(source, slot);
     job = JobKey{ generation, picture, desc.Width, desc.Height, width, height, version, scene };
     lastSeen = picture;
