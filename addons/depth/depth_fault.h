@@ -3,11 +3,13 @@
 // Failures the Depth add-on can be told to act out, so depth_check can run the paths that handle a failing graphics
 // card on a computer whose cards work. The plans come from the UNISHADE_DEPTH_FAULT environment variable, which only
 // tests set, separated by commas. Each is the name of a failure, then optionally @ and which load or run of the model it
-// strikes, counted from 1, with + after it to strike every that many, and for other-late : and how many milliseconds
+// strikes, counted from 1, or for output- which result becoming DEPTH, with + after it to strike every that many, and for other-late : and how many milliseconds
 // the other card is held. Such as other-late@3:8000, or other-hang@4,removed@8, or removed@10+ for a device removed
 // again and again. No graphics API, so tests can check it on every system.
 
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -26,6 +28,24 @@ enum class Fault : uint8_t
     OtherHang,    // the other card never starts a run, so what it holds is kept until Depth stops
     OtherRemoved, // the other card's device is removed during a run, as when its driver restarts
     Removed,      // Unishade's card's Direct3D 12 device is removed during a run
+    Output,       // the model's output is replaced with made-up values before it becomes DEPTH, as FaultPlan::output says
+};
+
+// The made-up outputs of Fault::Output. Every one also fills the texture's padding past the output's end with values
+// that are not numbers, which the shaders must leave out.
+enum class FakeOutput : uint8_t
+{
+    Ordinary,         // a ramp from near to far, as the model returns
+    Zeros,            // nothing but zeros, as WARP returns
+    NaN,              // nothing but values that are not numbers
+    OneNaN,           // the ramp with one value that is not a number
+    Infinity,         // the ramp with one positive infinity
+    NegativeInfinity, // the ramp with one negative infinity
+    Huge,             // the ramp scaled to near the largest finite value the output holds
+    Negative,         // the ramp shifted so its far part is below zero, which the model's last layer never returns
+    AllNegative,      // nothing above zero
+    Constant,         // one value everywhere, as for a flat wall
+    Flat,             // one value with differences of a thousandth of a percent
 };
 
 struct FaultPlan
@@ -35,7 +55,14 @@ struct FaultPlan
     unsigned at = 1;
     bool every = false;  // strikes at every multiple of at, not only at it
     double delayMs = 0; // for OtherLate
+    FakeOutput output = FakeOutput::Ordinary; // for Output
 };
+
+// The names of the made-up outputs in UNISHADE_DEPTH_FAULT, in FakeOutput's order.
+inline constexpr std::string_view kFakeOutputNames[] = { "output-ordinary", "output-zeros",    "output-nan",          "output-one-nan",
+                                                         "output-inf",      "output-negative-inf", "output-huge",     "output-negative",
+                                                         "output-all-negative", "output-constant", "output-flat" };
+static_assert(std::size(kFakeOutputNames) == static_cast<std::size_t>(FakeOutput::Flat) + 1);
 
 // Reads one plan. False, with plan left as it was, for text that is not one.
 inline bool ParseFault(std::string_view text, FaultPlan& plan)
@@ -77,6 +104,12 @@ inline bool ParseFault(std::string_view text, FaultPlan& plan)
     for (const auto& known : kNames)
         if (known.name == name)
             parsed.fault = known.fault;
+    for (std::size_t i = 0; i < std::size(kFakeOutputNames); ++i)
+        if (kFakeOutputNames[i] == name)
+        {
+            parsed.fault = Fault::Output;
+            parsed.output = static_cast<FakeOutput>(i);
+        }
     if (parsed.fault == Fault::None)
         return false;
     if (counted && !at.empty() && at.back() == '+')

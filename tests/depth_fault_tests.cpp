@@ -30,10 +30,14 @@ int main()
                 "a delay says how long");
     ok &= Check(ParseFault("other-late:300", plan) && plan.at == 1 && plan.delayMs == 300, "a delay needs no count");
     ok &= Check(ParseFault("removed@5+", plan) && plan.at == 5 && plan.every, "a plus repeats it");
+    ok &= Check(ParseFault("output-one-nan@3", plan) && plan.fault == Fault::Output && plan.output == depth::FakeOutput::OneNaN && plan.at == 3,
+                "a made-up output says which");
+    ok &= Check(ParseFault("output-flat@2+", plan) && plan.output == depth::FakeOutput::Flat && plan.every, "a made-up output can repeat");
 
     const FaultPlan kept = plan;
     for (const char* bad : { "", "nothing", "submit@", "submit@0", "submit@x", "submit:5", "other-late", "other-late:", "other-late:5s",
-                             "other-late@1:9999999999", "Submit", "submit@1@2", "submit@+", "submit@0+", "submit+" })
+                             "other-late@1:9999999999", "Submit", "submit@1@2", "submit@+", "submit@0+", "submit+", "output", "output-",
+                             "output-nan:5" })
     {
         FaultPlan tried = kept;
         if (!Check(!ParseFault(bad, tried), bad) || !Check(tried.fault == kept.fault && tried.at == kept.at, "a bad plan leaves the plan as it was"))
