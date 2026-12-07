@@ -656,6 +656,17 @@ enum Figure : size_t
     kInputStart,
     kOutputSeen,
     kModelIdle,
+    // With motion, on Unishade's card: keeping the luminance of an estimate's frame with the anchor, and each frame
+    // copying the frame, shrinking it to luminance, searching and picking the whole picture's motion, searching each
+    // block's, and moving the anchor into DEPTH, and all of that together.
+    kAnchorLuma,
+    kTrackCopy,
+    kTrackLuma,
+    kSearch,
+    kPick,
+    kBlockSearch,
+    kReproject,
+    kTrack,
     kFigures,
 };
 
@@ -668,7 +679,10 @@ constexpr const char* kFigureNames[] = { "copying the frame", "shrinking it", "f
                                          "how far DEPTH trails the picture as effects read it",
                                          "the time since the last usable estimate as effects read it",
                                          "from the request to the model's card starting on the input",
-                                         "from the output being done to the main thread seeing it", "the model's card idle between runs" };
+                                         "from the output being done to the main thread seeing it", "the model's card idle between runs",
+                                         "keeping the estimate's frame's luminance", "copying the frame for motion", "shrinking it to luminance",
+                                         "searching the whole picture's motion", "picking it", "searching each block's motion",
+                                         "moving depth into DEPTH", "following motion in all" };
 static_assert(std::size(kFigureNames) == kFigures);
 
 std::vector<Series> MakeFigures()
@@ -678,7 +692,7 @@ std::vector<Series> MakeFigures()
         // Stages and copies take fractions of a millisecond, the worker's steps up to a few hundred, and the model, waits
         // and ages up to seconds.
         figures.emplace_back(i == kModel || i == kAwait || i == kCycle || (i >= kLatency && i < kInputStart) || i == kModelIdle ? 1.0
-                             : i < kSubmit || i == kWake                                                                 ? 0.01
+                             : i < kSubmit || i == kWake || i >= kAnchorLuma                                             ? 0.01
                                                                                                                           : 0.1,
                              4000);
     return figures;
@@ -716,6 +730,14 @@ enum Point : size_t
     kCopyStart,
     kCopyEnd,
     kPreprocessEnd,
+    kCommitEnd,
+    kTrackStart,
+    kTrackCopyEnd,
+    kTrackLumaEnd,
+    kSearchEnd,
+    kPickEnd,
+    kBlocksEnd,
+    kReprojectEnd,
     kPoints,
 };
 
@@ -1068,9 +1090,18 @@ private:
     // says, and with blocks by how far each block of it moved, as Reproject says.
     bool motion = false;
     bool blocks = false;
+    // The picture DEPTH was last made for from the anchor, and whether an estimate was offered to the anchor since, so a
+    // picture that stays, with an anchor that stays, is not followed again.
+    std::optional<uint64_t> trackedPicture;
+    bool anchorChanged = false;
+    // The frame as Track reads it, when Unishade's texture can be read by a shader, and otherwise a copy of it.
+    winrt::com_ptr<ID3D11ShaderResourceView> colorView;
     // Whether an estimate was offered to the anchor for these images. Whether one was usable, and so whether the anchor
     // holds anything, only the graphics card knows, in the motion buffer's anchor record, so nothing waits to read it.
     bool anchorOffered = false;
+    std::optional<size_t> unfinished; // the check whose DEPTH Track makes this frame, which ends its query after it
+    uint64_t tracked = 0;             // frames Track ran on
+    uint64_t framesSeen = 0;
     UINT lumaWidth = 0;
     UINT lumaHeight = 0;
     winrt::com_ptr<ID3D11Texture2D> anchor;
@@ -2951,6 +2982,8 @@ void Depth::Reject(const Check& check)
 void Depth::ForgetAnchor()
 {
     anchorOffered = false;
+    anchorChanged = false;
+    trackedPicture.reset();
     if (!motionTarget)
         return;
     const UINT zero[4] = {};
@@ -2985,7 +3018,8 @@ void Depth::Publish()
         Dispatch(Shader::CommitLuma, { slot.frameView.get(), nullptr, stateView.get() },
                  { nullptr, nullptr, nullptr, nullptr, nullptr, lumaTargets[0].get(), nullptr, motionTarget.get() }, (lumaWidth + 15) / 16,
                  (lumaHeight + 15) / 16);
-        anchorOffered = true;
+        Stamp(kCommitEnd);
+        anchorOffered = anchorChanged = true;
     }
     // Smooth's verdict goes to a free slot for CollectChecks. With none free, this one is not read; DEPTH already
     // followed the verdict either way.
@@ -2996,7 +3030,11 @@ void Depth::Publish()
         return;
     }
     context->CopyResource(check.staging.get(), state.get());
-    context->End(check.finished.get());
+    // With motion, DEPTH is only made from the anchor by Track later in the frame, so that is when it is finished.
+    if (motion)
+        unfinished = nextCheck;
+    else
+        context->End(check.finished.get());
     check.pending = true;
     check.seen = false;
     check.at = Seconds();
@@ -3214,7 +3252,10 @@ void Depth::CollectFrameTimers(bool wait)
         Figure figure;
         Point from, to;
     } kStages[] = { { kPeak, kPublishStart, kPeakEnd }, { kSmooth, kPeakEnd, kSmoothEnd }, { kUpsample, kSmoothEnd, kUpsampleEnd },
-                    { kCopy, kCopyStart, kCopyEnd }, { kPreprocess, kCopyEnd, kPreprocessEnd } };
+                    { kCopy, kCopyStart, kCopyEnd }, { kPreprocess, kCopyEnd, kPreprocessEnd }, { kAnchorLuma, kUpsampleEnd, kCommitEnd },
+                    { kTrackCopy, kTrackStart, kTrackCopyEnd }, { kTrackLuma, kTrackCopyEnd, kTrackLumaEnd }, { kSearch, kTrackLumaEnd, kSearchEnd },
+                    { kPick, kSearchEnd, kPickEnd }, { kBlockSearch, kPickEnd, kBlocksEnd }, { kReproject, kBlocksEnd, kReprojectEnd },
+                    { kTrack, kTrackStart, kReprojectEnd } };
     for (FrameTimer& timer : frameTimers)
     {
         if (!timer.pending)
@@ -3352,6 +3393,9 @@ void Depth::LogFigures()
 {
     // Every result became DEPTH as its check decided on the graphics card. Only reading the verdicts back can miss some,
     // so those are counted apart and not taken as usable.
+    if (motion)
+        Log(UNISHADE_LOG_INFO, "Depth followed motion on %llu of %llu frames, %s.", static_cast<unsigned long long>(tracked),
+            static_cast<unsigned long long>(framesSeen), colorView ? "reading Unishade's frame" : "from a copy of Unishade's frame");
     Log(UNISHADE_LOG_INFO, "Since starting: %llu results were made into DEPTH, of which their checks found %llu usable and %llu unusable, which "
                            "left DEPTH as it was, and %llu checks were not read because all four places for them were in use, and %llu because "
                            "the device was lost. %llu frames were skipped while the model ran, %llu were held back by Most estimates a second, "
@@ -3385,11 +3429,17 @@ void Depth::LogState()
 void Depth::Open(const UnishadeFrame& frame)
 {
     color = nullptr;
+    colorView = nullptr;
     depth = nullptr;
     depthTarget = nullptr;
     hostFence = nullptr;
     winrt::check_hresult(device->OpenSharedFence(frame.fence, IID_PPV_ARGS(hostFence.put())));
     winrt::check_hresult(device->OpenSharedResource1(frame.color.handle, IID_PPV_ARGS(color.put())));
+    // Unishade makes its textures readable by shaders on Windows, but does not promise it, so Track copies the frame
+    // when it cannot read it.
+    colorView = nullptr;
+    if (motion && FAILED(device->CreateShaderResourceView(color.get(), nullptr, colorView.put())))
+        colorView = nullptr;
     winrt::check_hresult(device->OpenSharedResource1(frame.depth.handle, IID_PPV_ARGS(depth.put())));
     winrt::check_hresult(device->CreateUnorderedAccessView(depth.get(), nullptr, depthTarget.put()));
     generation = frame.generation;
@@ -3444,8 +3494,22 @@ void Depth::Frame(const UnishadeFrame& frame)
     else
         lastFrameAt = at;
     Update(color.get(), frame.picture, LongestSide(frame), choice, frame.settings[kModelGpuWaitSetting][0]);
-    if (motion && anchorOffered)
-        Track();
+    if (motion)
+    {
+        ++framesSeen;
+        if (anchorOffered && (anchorChanged || trackedPicture != frame.picture))
+        {
+            Track();
+            trackedPicture = frame.picture;
+            anchorChanged = false;
+            ++tracked;
+        }
+        if (unfinished)
+        {
+            context->End(checks[*unfinished].finished.get());
+            unfinished.reset();
+        }
+    }
     EndFrameTimer();
     // Effects read DEPTH after this, so this is how far it trails the picture when they do: how long ago its picture was
     // last shown, which is none while it still is, however long ago depth was made, as in a still scene.
@@ -3701,24 +3765,36 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
 // BlockSearch finds each block's own motion around it, all on the graphics card, so nothing waits for it.
 void Depth::Track()
 {
-    if (!currentCopy)
+    Stamp(kTrackStart);
+    ID3D11ShaderResourceView* frameView = colorView.get();
+    if (!frameView)
     {
-        D3D11_TEXTURE2D_DESC copy{};
-        slots[0].frameCopy->GetDesc(&copy);
-        winrt::check_hresult(device->CreateTexture2D(&copy, nullptr, currentCopy.put()));
-        winrt::check_hresult(device->CreateShaderResourceView(currentCopy.get(), nullptr, currentView.put()));
+        if (!currentCopy)
+        {
+            D3D11_TEXTURE2D_DESC copy{};
+            slots[0].frameCopy->GetDesc(&copy);
+            winrt::check_hresult(device->CreateTexture2D(&copy, nullptr, currentCopy.put()));
+            winrt::check_hresult(device->CreateShaderResourceView(currentCopy.get(), nullptr, currentView.put()));
+        }
+        context->CopyResource(currentCopy.get(), color.get());
+        frameView = currentView.get();
     }
-    context->CopyResource(currentCopy.get(), color.get());
-    Dispatch(Shader::Luma, { currentView.get() }, { nullptr, nullptr, nullptr, nullptr, nullptr, lumaTargets[1].get() }, (lumaWidth + 15) / 16, (lumaHeight + 15) / 16);
+    Stamp(kTrackCopyEnd);
+    Dispatch(Shader::Luma, { frameView }, { nullptr, nullptr, nullptr, nullptr, nullptr, lumaTargets[1].get() }, (lumaWidth + 15) / 16, (lumaHeight + 15) / 16);
+    Stamp(kTrackLumaEnd);
     Dispatch(Shader::Search, { nullptr, nullptr, nullptr, nullptr, lumaViews[0].get(), lumaViews[1].get() }, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get() },
              kShifts, 1);
+    Stamp(kSearchEnd);
     Dispatch(Shader::Pick, {}, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get(), motionTarget.get() }, 1, 1);
+    Stamp(kPickEnd);
     if (blocks)
         Dispatch(Shader::BlockSearch, { nullptr, nullptr, nullptr, nullptr, lumaViews[0].get(), lumaViews[1].get() }, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, motionTarget.get() },
                  Blocks(), 1);
+    Stamp(kBlocksEnd);
     Dispatch(blocks ? Shader::Reproject : Shader::ReprojectWhole,
              { nullptr, nullptr, nullptr, nullptr, lumaViews[0].get(), lumaViews[1].get(), motionView.get(), anchorView.get() }, { nullptr, nullptr, nullptr, depthTarget.get() },
              (sourceWidth + 15) / 16, (sourceHeight + 15) / 16);
+    Stamp(kReprojectEnd);
 }
 
 // Copies the frame into a slot and makes the model's input and the guide from it, and returns the fence value they are
