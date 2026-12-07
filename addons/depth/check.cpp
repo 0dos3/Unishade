@@ -25,7 +25,8 @@
 // the figures. --generation-at makes Unishade's images new from that measured frame on, as a game or capture switch
 // does, and --detail-at sets Detail to D from frame N on. The add-on writes what it measured of each stage to the log
 // when it stops, which this prints. With UNISHADE_DEPTH_FAULT in the environment, the add-on acts out a failure of a
-// graphics card, as depth_fault.h says.
+// graphics card, as depth_fault.h says. With UNISHADE_DEPTH_DEBUG=1, Direct3D's debug layers check what the add-on
+// does, and it logs what they find, which needs Windows' optional feature Graphics Tools.
 //
 // none for Depth.dll runs the frames without an add-on, to compare with. --load runs work like a game's on the same
 // card before each frame, on a device of its own, sized to take MS milliseconds alone, and says how long it took with
@@ -57,6 +58,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -80,6 +82,25 @@ void Log(const UnishadeHost*, UnishadeLogLevel, const char* text)
     std::printf("[Depth] %s\n", text);
     std::fflush(stdout);
 }
+
+// The add-on, unloaded as Unishade unloads it, also when a frame fails, so it stops as it would there and says what
+// it found.
+struct Loaded
+{
+    HMODULE library = nullptr;
+    const UnishadeAddon* addon = nullptr;
+    void* instance = nullptr;
+
+    void Unload()
+    {
+        if (addon && instance)
+            addon->destroy(std::exchange(instance, nullptr));
+        if (library)
+            FreeLibrary(std::exchange(library, nullptr));
+    }
+
+    ~Loaded() { Unload(); }
+};
 
 struct Shared
 {
@@ -581,15 +602,20 @@ int Main(int argc, wchar_t** argv)
 
     // The fence is Unishade's, which only counts up, so it goes on counting from one run to the next.
     uint64_t value = 0;
+    // Depth the add-on wrote that is not a number or outside 0 to 1, which no effect can use, over every frame read.
+    size_t badDepth = 0;
+    float lowestDepth = std::numeric_limits<float>::infinity();
+    float highestDepth = -std::numeric_limits<float>::infinity();
     for (int run = 0; run < repeat; ++run)
     {
         if (repeat > 1)
             std::printf("Run %d of %d\n", run + 1, repeat);
         const auto loadStarted = Clock::now();
         // With none for the add-on, frames go through without one, which is what Depth's figures are compared with.
-        HMODULE library = nullptr;
-        const UnishadeAddon* addon = nullptr;
-        void* instance = nullptr;
+        Loaded loaded;
+        HMODULE& library = loaded.library;
+        const UnishadeAddon*& addon = loaded.addon;
+        void*& instance = loaded.instance;
         char error[512] = "";
         if (module.filename() != L"none")
         {
@@ -752,6 +778,20 @@ int Main(int argc, wchar_t** argv)
             for (int y = 0; y < height; ++y)
                 std::memcpy(&values[size_t(y) * width], static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch, size_t(width) * 4);
             context->Unmap(readable.get(), 0);
+            const size_t bad = std::count_if(values.begin(), values.end(), [](float value) { return !(value >= 0 && value <= 1); });
+            if (bad && badDepth < 1000)
+            {
+                const auto first = std::find_if(values.begin(), values.end(), [](float value) { return !(value >= 0 && value <= 1); });
+                const size_t at = static_cast<size_t>(first - values.begin());
+                std::printf("Frame %d of the run, %s: %zu depth values are not numbers or outside 0 to 1, the first %.9g at %zu, %zu.\n", tick,
+                            warm < kWarm ? "before depth arrived" : "after", bad, *first, at % width, at / width);
+            }
+            badDepth += bad;
+            for (const float read : values)
+            {
+                lowestDepth = std::min(lowestDepth, read);
+                highestDepth = std::max(highestDepth, read);
+            }
             if (warm < kWarm)
             {
                 if (warm || !waitDepth || !addon || *std::min_element(values.begin(), values.end()) < 1)
@@ -770,11 +810,7 @@ int Main(int argc, wchar_t** argv)
                 last = values;
             ++index;
         }
-        if (addon)
-        {
-            addon->destroy(instance);
-            FreeLibrary(library);
-        }
+        loaded.Unload();
 
         std::sort(frameTimes.begin(), frameTimes.end());
         Result& result = results.emplace_back();
@@ -1085,6 +1121,13 @@ int Main(int argc, wchar_t** argv)
             summary("pixels depth trailed by", &Result::lag);
             summary("pixels in 95% of frames", &Result::lagP95);
         }
+    }
+    if (lowestDepth <= highestDepth)
+        std::printf("Depth read back ranged from %.9g to %.9g.\n", lowestDepth, highestDepth);
+    if (badDepth)
+    {
+        std::printf("The add-on wrote %zu depth values that are not numbers or outside 0 to 1.\n", badDepth);
+        return 1;
     }
     return 0;
 }
