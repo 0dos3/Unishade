@@ -46,6 +46,14 @@ inline const UnishadeSetting kSettings[] = {
       "the one built into the processor. A card built into the processor costs the game least where Unishade's card is "
       "busiest, but shares the processor's memory and power.",
       "Second graphics card" },
+    // Only Windows downloads both exports of the model. Their order is depth::PrecisionSetting's.
+    { "ModelPrecision", "Model precision", UNISHADE_SETTING_CHOICE, { 0 }, 0, 2, "Automatic\0Half\0Full\0",
+      "Which export of the model runs. Automatic times both the first time the model runs on a graphics card and keeps "
+      "the faster. Both estimate the same depth." },
+    // Windows only so far, since the add-on on macOS schedules its model apart.
+    { "MostEstimates", "Most estimates a second", UNISHADE_SETTING_INTEGER, { 0 }, 0, 60, nullptr,
+      "Depth estimates no more often than this, which leaves more of the graphics card to the game. 0 estimates as often "
+      "as the model can. A picture that stops changing is never estimated again, whatever this is." },
 #endif
 };
 
@@ -53,6 +61,8 @@ inline const UnishadeSetting kSettings[] = {
 constexpr int kModelGpuSetting = 1;
 constexpr int kModelGpuWaitSetting = 2;
 constexpr int kOtherGpuSetting = 3;
+constexpr int kModelPrecisionSetting = 4;
+constexpr int kMostEstimatesSetting = 5;
 #endif
 
 // The longest side of the model's input for the frame's Detail setting.

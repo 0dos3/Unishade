@@ -3,7 +3,7 @@
 // depth_check <Depth.dll> <add-on folder> <image> <output folder> [--size WxH] [--frames N] [--hold N] [--scroll X]
 //     [--fps N] [--detail N] [--gpu N] [--other N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]
 //     [--mode quality|performance] [--repeat N] [--generation-at N] [--detail-at N:D] [--load MS] [--wait-depth 0]
-//     [--csv <file>]
+//     [--precision N] [--rate N] [--deadline MS] [--csv <file>]
 // The picture is a part of the image, the size given, that moves across it by scroll pixels a frame for frames frames
 // and then stays for hold frames. With --part, the picture stays still and a rectangle from the other image moves
 // across it instead. With --cut, the picture comes from the other image from moving frame cut-at on. With --hud, still
@@ -31,7 +31,9 @@
 // none for Depth.dll runs the frames without an add-on, to compare with. --load runs work like a game's on the same
 // card before each frame, on a device of its own, sized to take MS milliseconds alone, and says how long it took with
 // Depth running, which is how much Depth holds a game up. --wait-depth 0 starts measuring after five seconds even when
-// no depth arrived, for an other card whose depth never does. --csv adds a line of figures for each run to a file.
+// no depth arrived, for an other card whose depth never does. --precision sets Model precision: 0 for automatic, 1 for half\r
+// and 2 for full. --rate sets Most estimates a second, 0 for no limit. --deadline counts the frames whose game work took\r
+// longer than MS, as frames a game would have missed. --csv adds a line of figures for each run to a file.
 
 #include <unishade_addon.h>
 
@@ -409,6 +411,7 @@ struct Result
     double loadP95Ms = 0;
     double loadP99Ms = 0;
     double loadWorstMs = 0;
+    double missed = 0; // the share of frames whose game work took longer than --deadline
     double worstMs = 0;
     double createMs = 0;
     int firstFrames = 0;
@@ -434,7 +437,7 @@ int Main(int argc, wchar_t** argv)
         std::printf("depth_check <Depth.dll> <add-on folder> <image> <output folder> [--size WxH] [--frames N] [--hold N] [--scroll X]\n"
                     "    [--fps N] [--detail N] [--gpu N] [--other N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]\n"
                     "    [--mode quality|performance] [--repeat N] [--generation-at N] [--detail-at N:D] [--load MS] [--wait-depth 0]\n"
-                    "    [--csv <file>]\n");
+                    "    [--precision N] [--rate N] [--deadline MS] [--csv <file>]\n");
         return 2;
     }
     const std::filesystem::path module = std::filesystem::absolute(argv[1]), output = argv[4];
@@ -442,9 +445,9 @@ int Main(int argc, wchar_t** argv)
     if (folder.back() != '\\' && folder.back() != '/')
         folder += '\\';
     int width = 1280, height = 720, frames = 120, hold = 60, scroll = 4, fps = 60, cutAt = -1, repeat = 1, generationAt = -1, detailAt = -1;
-    float detail = 1, gpu = 0, otherCard = 0, dark = 0, grain = 0, laterDetail = 1;
+    float detail = 1, gpu = 0, otherCard = 0, precision = 0, rate = 0, dark = 0, grain = 0, laterDetail = 1;
     bool hud = false, performance = false, waitDepth = true;
-    double loadTarget = 0;
+    double loadTarget = 0, deadline = 0;
     const wchar_t* csvFile = nullptr;
     const wchar_t* partFile = nullptr;
     const wchar_t* cutFile = nullptr;
@@ -471,6 +474,10 @@ int Main(int argc, wchar_t** argv)
             gpu = static_cast<float>(_wtoi(value));
         else if (option == L"--other")
             otherCard = static_cast<float>(_wtoi(value));
+        else if (option == L"--precision")
+            precision = static_cast<float>(_wtoi(value));
+        else if (option == L"--rate")
+            rate = static_cast<float>(_wtoi(value));
         else if (option == L"--part")
             partFile = value;
         else if (option == L"--cut")
@@ -491,6 +498,8 @@ int Main(int argc, wchar_t** argv)
         }
         else if (option == L"--load")
             loadTarget = std::max(0.0, _wtof(value));
+        else if (option == L"--deadline")
+            deadline = std::max(0.0, _wtof(value));
         else if (option == L"--wait-depth")
             waitDepth = _wtoi(value) != 0;
         else if (option == L"--csv")
@@ -648,6 +657,11 @@ int Main(int argc, wchar_t** argv)
         // Builds of the add-on from before the setting have fewer settings, and take the card they always took.
         if (settings.size() > 3)
             settings[3][0] = otherCard;
+        if (settings.size() > 5)
+        {
+            settings[4][0] = precision;
+            settings[5][0] = rate;
+        }
 
         std::vector<uint8_t> picture(size_t(width) * height * 4);
         // Drawing new noise for every frame would take longer than a frame, so each frame reads this from a place of its
@@ -829,9 +843,14 @@ int Main(int argc, wchar_t** argv)
             result.loadP95Ms = Percentile(loadTimes, 0.95);
             result.loadP99Ms = Percentile(loadTimes, 0.99);
             result.loadWorstMs = *std::max_element(loadTimes.begin(), loadTimes.end());
+            if (deadline > 0)
+                result.missed = static_cast<double>(std::count_if(loadTimes.begin(), loadTimes.end(), [&](double took) { return took > deadline; })) /
+                                static_cast<double>(loadTimes.size());
             std::printf("The game's work took %.2f ms on average, %.2f ms in the middle, %.2f ms in 95%% of frames, %.2f ms in 99%% and %.2f ms "
                         "at worst.\n",
                         result.loadMs, result.loadMedianMs, result.loadP95Ms, result.loadP99Ms, result.loadWorstMs);
+            if (deadline > 0)
+                std::printf("%.1f%% of frames took the game's work longer than %.2f ms.\n", result.missed * 100, deadline);
         }
         if (csvFile)
         {
@@ -839,10 +858,10 @@ int Main(int argc, wchar_t** argv)
             _wfopen_s(&rows, csvFile, L"a");
             if (rows)
             {
-                std::fprintf(rows, "%ls,%d,%s,%.0f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.0f,%d\n", module.filename().c_str(), run + 1,
+                std::fprintf(rows, "%ls,%d,%s,%.0f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.0f,%d,%.4f\n", module.filename().c_str(), run + 1,
                              performance ? "performance" : "quality", gpu, result.callMs, result.frameMs, result.medianMs, result.p95Ms,
                              result.p99Ms, result.worstMs, result.loadMs, result.loadMedianMs, result.loadP95Ms, result.loadP99Ms,
-                             result.loadWorstMs, result.createMs, result.firstFrames);
+                             result.loadWorstMs, result.createMs, result.firstFrames, result.missed);
                 std::fclose(rows);
             }
         }
