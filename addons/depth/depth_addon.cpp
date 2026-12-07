@@ -211,8 +211,8 @@ std::vector<Series> MakeFigures()
 {
     std::vector<Series> figures;
     for (size_t i = 0; i < kFigures; ++i)
-        // Stages take fractions of a millisecond, and waits and ages up to seconds.
-        figures.emplace_back(i < kSubmit ? 0.01 : 1.0, 4000);
+        // Stages and copies take fractions of a millisecond, and the model, waits and ages up to seconds.
+        figures.emplace_back(i < kSubmit && i != kModel ? 0.01 : 1.0, 4000);
     return figures;
 }
 
