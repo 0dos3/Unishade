@@ -908,14 +908,18 @@ int Main(int argc, wchar_t** argv)
             }
             return to >= 0 && to < width && !inHud(to, y) ? to : -1;
         };
-        // The background pixels of frame i that the part covered in one of the kWake frames before.
+        // The pixels of frame i that came into view in the kWake frames before: the background the part covered, or on a
+        // pan, what was beyond the picture's edge.
         const auto uncovered = [&](int i, int x, int y) {
             const Layout& a = layouts[i];
-            if (a.part < 0 || partRect.Contains(x - a.part, y))
+            if (a.part >= 0 && partRect.Contains(x - a.part, y))
                 return false;
             for (int k = 1; k <= kWake && i - k >= 0; ++k)
-                if (partRect.Contains(x - layouts[i - k].part, y))
+            {
+                const Layout& b = layouts[i - k];
+                if (a.part >= 0 ? partRect.Contains(x - b.part, y) : a.second == b.second && (x + a.offset - b.offset < 0 || x + a.offset - b.offset >= width))
                     return true;
+            }
             return false;
         };
         // The mean difference between frame i's closeness and frame j's where i's pixels show in j, as a share of j's mean
@@ -1046,13 +1050,10 @@ int Main(int argc, wchar_t** argv)
                 late.push_back(rest.difference);
                 off.push_back(rest.scale);
             }
+            if (const Comparison opened = compare(index, total - 1, [&](int x, int y) { return uncovered(index, x, y); }); opened.pixels)
+                wake.push_back(opened.difference);
             if (partFile)
-            {
-                const Comparison opened = compare(index, total - 1, [&](int x, int y) { return uncovered(index, x, y); });
-                if (opened.pixels)
-                    wake.push_back(opened.difference);
                 part.push_back(compare(index, total - 1, [&](int x, int y) { return partRect.Contains(x - layouts[index].part, y); }).difference);
-            }
         }
         if (csv)
             std::fclose(csv);
@@ -1081,6 +1082,8 @@ int Main(int argc, wchar_t** argv)
         if (partFile)
             std::printf("On the moving part it was %.3f%% from rest, and %.3f%% where the part had just uncovered the background.\n", 100 * Mean(part),
                         100 * Mean(wake));
+        else if (!wake.empty())
+            std::printf("Where the picture had just come into view at its edge, it was %.3f%% from rest.\n", 100 * Mean(wake));
         if (cutFile)
         {
             // How far from the new scene's rest depth each frame after the cut was, in groups of frames.
