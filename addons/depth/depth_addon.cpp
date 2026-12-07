@@ -514,6 +514,14 @@ struct Check
     winrt::com_ptr<ID3D11Query> finished; // done once Direct3D 11 finished making DEPTH
     double at = 0;               // when DEPTH was made, in Seconds()
     bool seen = false;           // whether finished was seen done yet
+    // Which result it checks, by its place among all results, and what DEPTH's result was before it, which DEPTH still
+    // holds if the check finds this one unusable.
+    uint64_t serial = 0;
+    uint64_t picture = 0; // the picture it was estimated from
+    uint64_t previousSerial = 0;
+    double previousFrom = -1;
+    uint64_t previousPicture = 0;
+    double previousShownAt = 0;
 };
 
 // Timestamps of one frame, read a few frames later.
@@ -718,6 +726,7 @@ private:
     void QueueNext(ID3D11Texture2D* source, uint64_t picture, const D3D11_TEXTURE2D_DESC& desc, int longest);
     void Dispatch(size_t shader, std::array<ID3D11ShaderResourceView*, 8> views, std::array<ID3D11UnorderedAccessView*, 8> targets, UINT x, UINT y);
     void Track(ID3D11Texture2D* source);
+    void Reject(const Check& check);
     void Open(const UnishadeFrame& frame);
     void Update(ID3D11Texture2D* source, uint64_t picture, int size, GpuChoice choice, double limitMs);
     void WatchStall();
@@ -797,6 +806,12 @@ private:
     UINT sourceWidth = 0;
     UINT sourceHeight = 0;
     std::optional<uint64_t> lastInput;
+    // A picture whose estimate was unusable is estimated again, since a still picture is otherwise never estimated
+    // again and DEPTH would keep nothing for it, but only this many times in a row, so a model that only ever returns
+    // unusable depth does not run flat out on a still picture.
+    static constexpr unsigned kRetries = 3;
+    uint64_t retriedPicture = 0;
+    unsigned retries = 0;
     Clock::time_point requestedAt{};
     std::atomic<double> workerMs = 0;
     bool slowRequestLogged = false;
@@ -1015,6 +1030,9 @@ private:
     double publishedFrom = -1; // when the frame it came from arrived
     uint64_t publishedPicture = 0;
     double publishedShownAt = 0; // when DEPTH's picture was last shown
+    // The result these describe, by its place among all results made into DEPTH, 0 for none. They describe the latest
+    // result until its check finds it unusable, and then the one before it again, since DEPTH kept that.
+    uint64_t publishedSerial = 0;
     double jobShownAt = 0;       // and the estimate in flight's
     double rateSince = 0;
     unsigned rateCount = 0;
@@ -2698,6 +2716,12 @@ void Depth::Publish()
     check.engine = latestEngine;
     check.version = version;
     check.generation = generation;
+    check.serial = publishes;
+    check.picture = job.picture;
+    check.previousSerial = publishedSerial;
+    check.previousFrom = publishedFrom;
+    check.previousPicture = publishedPicture;
+    check.previousShownAt = publishedShownAt;
     nextCheck = (nextCheck + 1) % checks.size();
 }
 
@@ -2816,6 +2840,7 @@ void Depth::CollectChecks(bool wait)
             continue;
         }
         ++unusable;
+        Reject(check);
         char reason[256];
         std::snprintf(reason, sizeof(reason), "%s returned depth that cannot be used: of its values, %.0f were not numbers, %.0f were zero "
                       "and the nearest was %g.",
@@ -3083,6 +3108,7 @@ void Depth::Open(const UnishadeFrame& frame)
     // DEPTH starts over at the far plane, so it has no frame until the next result, and the nearest point of other
     // images says nothing about these.
     publishedFrom = -1;
+    publishedSerial = 0;
     anchorReady = false;
     usableAt = -1;
     if (stateTarget)
@@ -3280,6 +3306,7 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
                     publishedFrom = publishedAt - latency / 1000;
                     publishedPicture = job.picture;
                     publishedShownAt = jobShownAt;
+                    publishedSerial = publishes;
                     ++rateCount;
                     if (publishedAt - rateSince >= 2)
                     {
@@ -3378,6 +3405,41 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
     lastSeen = picture;
     Request(value, slot);
     lastInput = picture;
+}
+
+// Takes back what an unusable result's check says DEPTH did not get: if the result is still the one DEPTH's figures
+// describe, they go back to the result before it, which DEPTH kept, and a result checked later that took this one for
+// the one before it takes that one instead. The picture it came from is estimated again, as kRetries says.
+void Depth::Reject(const Check& check)
+{
+    if (check.generation == generation && lastInput && *lastInput == check.picture)
+    {
+        if (retriedPicture != check.picture)
+        {
+            retriedPicture = check.picture;
+            retries = 0;
+        }
+        if (retries < kRetries)
+        {
+            ++retries;
+            lastInput.reset();
+        }
+    }
+    if (publishedSerial == check.serial)
+    {
+        publishedSerial = check.previousSerial;
+        publishedFrom = check.previousFrom;
+        publishedPicture = check.previousPicture;
+        publishedShownAt = check.previousShownAt;
+    }
+    for (Check& later : checks)
+        if (later.pending && later.previousSerial == check.serial)
+        {
+            later.previousSerial = check.previousSerial;
+            later.previousFrom = check.previousFrom;
+            later.previousPicture = check.previousPicture;
+            later.previousShownAt = check.previousShownAt;
+        }
 }
 
 // Moves the anchor into DEPTH by how far the whole picture moved since the anchor's frame: the frame now is shrunk to
