@@ -346,6 +346,7 @@ struct Check
     bool fromOther = false;      // whether the other card ran the model
     uint64_t job = 0;            // which request it answered
     uint64_t engine = 0;         // the model and card that made it, as Engine::serial
+    unsigned version = 0;        // of the textures it went through
     uint64_t generation = 0;     // Unishade's images it was made for
     winrt::com_ptr<ID3D11Query> finished; // done once Direct3D 11 finished making DEPTH
     double at = 0;               // when DEPTH was made, in Seconds()
@@ -770,6 +771,8 @@ private:
     unsigned long long usableChecked = 0;
     unsigned long long checksLost = 0; // pending when their device was lost
     UnusableStreak streak;
+    uint64_t scaleGeneration = UINT64_MAX; // the images and textures the depth scale was last logged for
+    unsigned scaleVersion = 0;
     uint64_t jobs = 0;          // requests with an input, which number the checks
     uint64_t latestEngine = 0;  // the engine of the last job the worker finished, as the main thread knows it
     std::string lastFailure;
@@ -1971,6 +1974,7 @@ void Depth::Publish()
     check.fromOther = runsOnOther;
     check.job = jobs;
     check.engine = latestEngine;
+    check.version = version;
     check.generation = generation;
     nextCheck = (nextCheck + 1) % checks.size();
 }
@@ -2077,6 +2081,15 @@ void Depth::CollectChecks(bool wait)
             ++usableChecked;
             if (check.generation == generation)
                 usableAt = std::max(usableAt, check.at);
+            // Smooth starts the scale at the first usable estimate's own nearest point once it was cleared, as for new
+            // images or textures, so the two match here unless something older blended in.
+            if (check.generation == generation && check.version == version && (scaleGeneration != generation || scaleVersion != version))
+            {
+                scaleGeneration = generation;
+                scaleVersion = version;
+                Log(UNISHADE_LOG_INFO, "The first usable estimate for these images set the depth scale to %g, and its own nearest point was %g.",
+                    record[0], record[9]);
+            }
             continue;
         }
         ++unusable;
