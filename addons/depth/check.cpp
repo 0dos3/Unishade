@@ -1,7 +1,7 @@
 // Runs a moving picture through the Depth add-on as Unishade does, without a window, and says how steady its depth is
 // and how sharp its edges are.
 // depth_check <Depth.dll> <add-on folder> <image> <output folder> [--size WxH] [--frames N] [--hold N] [--scroll X]
-//     [--fps N] [--detail N] [--gpu N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]
+//     [--fps N] [--detail N] [--gpu N] [--other N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]
 //     [--mode quality|performance] [--repeat N] [--generation-at N] [--detail-at N:D] [--load MS] [--wait-depth 0]
 //     [--csv <file>]
 // The picture is a part of the image, the size given, that moves across it by scroll pixels a frame for frames frames
@@ -13,8 +13,11 @@
 // as a game's picture does even where nothing in it moves. The add-on folder holds the model and ONNX Runtime. The
 // depth of the last moving frame and of the last frame are written as PNG, with the normals effects would make of them,
 // and the figures of every frame to frames.csv. --gpu sets Run the model on, by its place in the list: 1 for another
-// graphics card when it keeps up, 2 for another one. With UNISHADE_DEPTH_SAME_CARD=1 in the environment, the add-on takes
-// the card Unishade draws with for the other one too, which runs the path between two cards on a computer with one.
+// graphics card when it keeps up, 2 for another one. --other sets Other graphics card the same way: 0 for automatic,
+// 1 for the one built into the processor, 2 for a dedicated one and 3 for the one named in "Depth graphics card.txt"
+// in the add-on folder, by the identity the add-on logs for each card. With UNISHADE_DEPTH_SAME_CARD=1 in the
+// environment, the add-on takes the card Unishade draws with for the other one too, which runs the path between two
+// cards on a computer with one.
 //
 // Quality mode, the default, reads depth back after every frame to measure it, which makes the graphics card finish
 // first. Performance mode only reads it until depth arrives, so the frame times are the add-on's alone, and says nothing
@@ -408,7 +411,7 @@ int Main(int argc, wchar_t** argv)
     if (argc < 5)
     {
         std::printf("depth_check <Depth.dll> <add-on folder> <image> <output folder> [--size WxH] [--frames N] [--hold N] [--scroll X]\n"
-                    "    [--fps N] [--detail N] [--gpu N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]\n"
+                    "    [--fps N] [--detail N] [--gpu N] [--other N] [--part <image>] [--cut <image>] [--cut-at N] [--hud 1] [--dark F] [--grain N]\n"
                     "    [--mode quality|performance] [--repeat N] [--generation-at N] [--detail-at N:D] [--load MS] [--wait-depth 0]\n"
                     "    [--csv <file>]\n");
         return 2;
@@ -418,7 +421,7 @@ int Main(int argc, wchar_t** argv)
     if (folder.back() != '\\' && folder.back() != '/')
         folder += '\\';
     int width = 1280, height = 720, frames = 120, hold = 60, scroll = 4, fps = 60, cutAt = -1, repeat = 1, generationAt = -1, detailAt = -1;
-    float detail = 1, gpu = 0, dark = 0, grain = 0, laterDetail = 1;
+    float detail = 1, gpu = 0, otherCard = 0, dark = 0, grain = 0, laterDetail = 1;
     bool hud = false, performance = false, waitDepth = true;
     double loadTarget = 0;
     const wchar_t* csvFile = nullptr;
@@ -445,6 +448,8 @@ int Main(int argc, wchar_t** argv)
             detail = static_cast<float>(_wtoi(value));
         else if (option == L"--gpu")
             gpu = static_cast<float>(_wtoi(value));
+        else if (option == L"--other")
+            otherCard = static_cast<float>(_wtoi(value));
         else if (option == L"--part")
             partFile = value;
         else if (option == L"--cut")
@@ -614,6 +619,9 @@ int Main(int argc, wchar_t** argv)
             std::copy_n(addon->settings[i].defaultValue, 4, settings[i].data());
         if (settings.size() > 1)
             settings[1][0] = gpu;
+        // Builds of the add-on from before the setting have fewer settings, and take the card they always took.
+        if (settings.size() > 3)
+            settings[3][0] = otherCard;
 
         std::vector<uint8_t> picture(size_t(width) * height * 4);
         // Drawing new noise for every frame would take longer than a frame, so each frame reads this from a place of its
