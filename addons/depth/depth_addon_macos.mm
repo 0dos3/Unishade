@@ -46,6 +46,8 @@ struct Sizes
     uint2 ModelSize; // of the model's input and output
     uint HalfInput;
     uint HalfOutput;
+    float Elapsed; // seconds since the last estimate became DEPTH, for PeakBlend
+    uint Padding;
 };
 
 float Load(constant Sizes& sizes, device const float* result, device const half* halfResult, uint index)
@@ -111,13 +113,13 @@ kernel void Peak(uint id [[thread_position_in_grid]], uint lane [[thread_index_i
 }
 
 // Moves the peak kept in state towards the output's. State starts out zero, until z marks it as set.
-kernel void Smooth(device const uint* keys [[buffer(5)]], device float4* state [[buffer(6)]])
+kernel void Smooth(constant Sizes& sizes [[buffer(0)]], device const uint* keys [[buffer(5)]], device float4* state [[buffer(6)]])
 {
     float peak = Unordered(keys[0]);
     float4 current = state[0];
     if (current.z == 0)
         current.x = peak;
-    state[0] = float4(current.x + (peak - current.x) * PeakSmoothing, 0, 1, 0);
+    state[0] = float4(current.x + (peak - current.x) * PeakBlend(sizes.Elapsed), 0, 1, 0);
 }
 
 // Upsamples the output to the frame's size with a joint bilateral filter, as Weight says.
@@ -174,6 +176,8 @@ struct Sizes
     uint32_t modelSize[2];
     uint32_t halfInput;
     uint32_t halfOutput;
+    float elapsed;
+    uint32_t padding;
 };
 
 class Depth
@@ -233,6 +237,7 @@ private:
     id<MTLBuffer> keys = nil;
     id<MTLBuffer> state = nil;
     Sizes sizes{};
+    Clock::time_point smoothedAt{}; // when the last estimate was smoothed, for Elapsed
 
     // The worker owns the model. While busy is set it reads the fields below and writes the model's size and types,
     // and the main thread only touches them while it is clear.
@@ -463,7 +468,8 @@ void Depth::CreateShared(id<MTLCommandBuffer> commands)
     inputMemory = input.contents;
     outputMemory = output.contents;
     ++version;
-    sizes = { { sourceWidth, sourceHeight }, { static_cast<uint32_t>(width), static_cast<uint32_t>(height) }, halfInput, halfOutput };
+    sizes = { { sourceWidth, sourceHeight }, { static_cast<uint32_t>(width), static_cast<uint32_t>(height) }, halfInput, halfOutput, 0, 0 };
+    smoothedAt = {};
     Far(commands);
 }
 
@@ -483,6 +489,10 @@ void Depth::Publish(id<MTLCommandBuffer> commands)
     // The graphics card is done with keys, since every frame waits for its work.
     *static_cast<uint32_t*>(keys.contents) = 0;
     const NSUInteger pixels = static_cast<NSUInteger>(width) * height;
+    // Over a second, the depth scale has all but reached the new one anyway.
+    const Clock::time_point now = Clock::now();
+    sizes.elapsed = smoothedAt == Clock::time_point{} ? 0.0f : static_cast<float>(std::min(std::chrono::duration<double>(now - smoothedAt).count(), 1.0));
+    smoothedAt = now;
     id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
     [encoder setBytes:&sizes length:sizeof(sizes) atIndex:0];
     [encoder setBuffer:output offset:0 atIndex:3];

@@ -91,8 +91,11 @@ constexpr char kShaderShared[] = R"(
 // ImageNet's mean and deviation, which the model's input is normalized with.
 CONSTANT float3 Mean = float3(0.485, 0.456, 0.406);
 CONSTANT float3 Std = float3(0.229, 0.224, 0.225);
-// Blend factor for the depth scale, so the whole image does not pulse when something close enters or leaves the view.
+// How far the depth scale moves towards a new estimate's in PeakSeconds, so the whole image does not pulse when
+// something close enters or leaves the view. It follows time rather than estimates, so it settles as fast whether
+// estimates come a few or many times a second.
 CONSTANT float PeakSmoothing = 0.2;
+CONSTANT float PeakSeconds = 0.1;
 // Unishade's RESHADE_DEPTH_LINEARIZATION_FAR_PLANE.
 CONSTANT float FarPlane = 1000.0;
 // The model only knows how far things are relative to each other. The nearest thing in view is put at this fraction
@@ -109,6 +112,12 @@ float Weight(float2 offset, float3 difference)
 {
     return exp(-dot(offset, offset) / (2 * SpatialSigma * SpatialSigma)) *
            (exp(-dot(difference, difference) / (2 * ColorSigma * ColorSigma)) + 1e-3f);
+}
+
+// The share of the way the depth scale moves towards a new estimate's, seconds after the last estimate.
+float PeakBlend(float seconds)
+{
+    return 1 - pow(1 - PeakSmoothing, seconds / PeakSeconds);
 }
 
 // DEPTH for an output value divided by the smoothed peak. The output is inverse depth, so distance goes with its

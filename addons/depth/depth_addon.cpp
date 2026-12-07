@@ -70,6 +70,7 @@ cbuffer Sizes : register(b0)
     uint InputWidth;  // values in a row of the input texture
     uint OutputWidth; // and of the output texture
     uint2 LumaSize;   // of the luminance motion is found from, an eighth of the source's
+    float Elapsed;    // seconds since the last estimate became DEPTH, for PeakBlend
 };
 Texture2D<float4> Source : register(t0);
 Texture2D<float> Result : register(t1);
@@ -204,7 +205,7 @@ void Smooth()
     {
         if (state.z == 0)
             state.x = peak;
-        state.x += (peak - state.x) * PeakSmoothing;
+        state.x += (peak - state.x) * PeakBlend(Elapsed);
         state.z = 1;
     }
     State[0] = float4(state.x, 0, state.z, usable ? 1 : 0);
@@ -1201,6 +1202,8 @@ private:
     winrt::com_ptr<ID3D11DeviceContext4> context;
     std::array<winrt::com_ptr<ID3D11ComputeShader>, std::size(kEntryPoints)> shaders;
     winrt::com_ptr<ID3D11Buffer> sizes;
+    std::array<UINT, 12> sizeValues{}; // as Sizes in the shaders, the last three only filling it to 16 bytes
+    double smoothedAt = -1;             // when the last estimate's output was smoothed, for Elapsed
     // Unishade's, for the frame's generation.
     uint64_t generation = UINT64_MAX;
     winrt::com_ptr<ID3D11Fence> hostFence;
@@ -1571,7 +1574,7 @@ Depth::Depth(const UnishadeHost& unishade) : host(unishade), directory(Wide(unis
         winrt::check_hresult(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, shaders[i].put()));
     }
     D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth = 32;
+    desc.ByteWidth = sizeof(sizeValues);
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     winrt::check_hresult(device->CreateBuffer(&desc, nullptr, sizes.put()));
@@ -3155,9 +3158,10 @@ void Depth::CreateShared()
         }
     }
     ForgetAnchor();
-    const UINT values[8] = { sourceWidth, sourceHeight, static_cast<UINT>(width), static_cast<UINT>(height), kRowBytes / (halfInput ? 2 : 4),
-                             kRowBytes / (halfOutput ? 2 : 4), lumaWidth, lumaHeight };
-    context->UpdateSubresource(sizes.get(), 0, nullptr, values, 0, 0);
+    sizeValues = { sourceWidth, sourceHeight, static_cast<UINT>(width), static_cast<UINT>(height), kRowBytes / (halfInput ? 2 : 4),
+                   kRowBytes / (halfOutput ? 2 : 4), lumaWidth, lumaHeight, 0 };
+    smoothedAt = -1;
+    context->UpdateSubresource(sizes.get(), 0, nullptr, sizeValues.data(), 0, 0);
 }
 
 // Takes back what an unusable result's check says DEPTH did not get: if the result is still the one DEPTH's figures
@@ -3273,6 +3277,12 @@ void Depth::Publish()
     const UINT pixels = static_cast<UINT>(width * height);
     Dispatch(Shader::Peak, { nullptr, slot.outputView.get() }, { nullptr, keysTarget.get() }, (pixels + 255) / 256, 1);
     Stamp(kPeakEnd);
+    // A constant buffer is only ever written whole. Over a second, the depth scale has all but reached the new one anyway.
+    const double now = Seconds();
+    const float elapsed = smoothedAt < 0 ? 0.0f : static_cast<float>(std::min(now - smoothedAt, 1.0));
+    smoothedAt = now;
+    std::memcpy(&sizeValues[8], &elapsed, sizeof(elapsed));
+    context->UpdateSubresource(sizes.get(), 0, nullptr, sizeValues.data(), 0, 0);
     Dispatch(Shader::Smooth, {}, { nullptr, keysTarget.get(), stateTarget.get() }, 1, 1);
     Stamp(kSmoothEnd);
     Dispatch(Shader::Upsample, { slot.frameView.get(), slot.outputView.get(), stateView.get(), slot.guideView.get() },
