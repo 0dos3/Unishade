@@ -107,7 +107,8 @@ float Weight(float2 offset, float3 difference)
 float StoredDepth(float closeness)
 {
     float distance01 = Nearest / max(closeness, Nearest);
-    return distance01 * FarPlane / (1 + distance01 * (FarPlane - 1));
+    // Rounding can leave the far plane a hair above 1, outside what depth holds.
+    return min(distance01 * FarPlane / (1 + distance01 * (FarPlane - 1)), 1.0f);
 }
 )";
 } // namespace depth
