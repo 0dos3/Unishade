@@ -35,7 +35,14 @@ Only the model moves. Shrinking the picture for it and turning its result into d
 
 This is experimental. It has only been checked on a PC with one graphics card standing in for two, so it's not yet known how much it speeds up a game.
 
-Depth from the other card arrives a little later, and effects show the last depth until the next arrives, as they always do while the model works. With more than one other card, Depth picks the one with the most memory of its own. Depth goes back to Unishade's card and says why when the other card:
+**Other graphics card** picks which card the model moves to:
+
+- **Automatic**, the default, takes a dedicated card besides Unishade's when there is one, the one with the most memory of its own, and otherwise the one built into the processor.
+- **The one built into the processor** takes the card that shares the processor's memory. Depth tells it apart by how it reaches memory, not by how much it has. It costs the game least when Unishade's card is the busiest part of the PC, but it shares the processor's memory and power.
+- **A dedicated one** takes a card with memory of its own besides Unishade's.
+- **The one picked below** shows a list of the cards the model can move to. The pick is saved in `Depth graphics card.txt` in Unishade's data folder, by the card's model rather than by its place in the list, which can change when Windows starts. When the picked card is gone, the model stays on Unishade's card and Depth says why.
+
+Depth from the other card arrives a little later, and effects show the last depth until the next arrives, as they always do while the model works. Depth goes back to Unishade's card and says why when the other card:
 
 - **Stops working**, such as when its driver restarts. Depth tries it again later.
 - **Takes longer than 5 seconds** for one estimate. Depth tries it again later.
@@ -43,7 +50,7 @@ Depth from the other card arrives a little later, and effects show the last dept
 
 Depth never shows a result that was made for another game, capture or picture size. A result that arrives after one of those changed is dropped, and depth stays empty until the next one arrives.
 
-Under the settings, Depth lists your graphics cards, says which one the model runs on and why, how long depth takes from a frame to its result, how often it updates, and how old the depth shown is. It also counts results dropped as stale and the other card's failures, and shows the last problem. Macs choose where the model runs themselves, so the setting is Windows only.
+Under the settings, Depth lists your graphics cards with their kind and how much of the memory Windows lets each use is in use, says which one the model runs on and why, how long depth takes from a frame to its result, how often it updates, and how old the depth shown is. It also counts results dropped as stale and the other card's failures, and shows the last problem. Macs choose where the model runs themselves, so the setting is Windows only.
 
 On Windows, it also shows:
 

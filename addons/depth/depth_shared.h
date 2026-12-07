@@ -39,12 +39,20 @@ inline const UnishadeSetting kSettings[] = {
       "With \"when it keeps up\", the model goes back to Unishade's graphics card when depth takes longer than this from "
       "frame to result on the other one.",
       "Second graphics card", "ms" },
+    // Their order is depth::OtherKind's.
+    { "OtherGpu", "Other graphics card", UNISHADE_SETTING_CHOICE, { 0 }, 0, 3,
+      "Automatic\0The one built into the processor\0A dedicated one\0The one picked below\0",
+      "Which card the model moves to. Automatic takes a dedicated card when there is one besides Unishade's, otherwise "
+      "the one built into the processor. A card built into the processor costs the game least where Unishade's card is "
+      "busiest, but shares the processor's memory and power.",
+      "Second graphics card" },
 #endif
 };
 
 #ifdef _WIN32
 constexpr int kModelGpuSetting = 1;
 constexpr int kModelGpuWaitSetting = 2;
+constexpr int kOtherGpuSetting = 3;
 #endif
 
 // The longest side of the model's input for the frame's Detail setting.

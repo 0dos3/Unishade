@@ -295,6 +295,8 @@ struct Engine
 {
     bool other = false;
     winrt::com_ptr<ID3D12Device> device;
+    // The other card it was made on, which only identifies it, as one of Depth's adapterObjects.
+    IDXGIAdapter1* adapter = nullptr;
     std::unique_ptr<DepthModel> model;
     int width = 0;
     int height = 0;
@@ -379,6 +381,8 @@ public:
 private:
     void Log(UnishadeLogLevel level, const char* format, ...);
     void ListAdapters(IDXGIFactory4* factory, const LUID& unishade);
+    std::wstring PickedFile() const;
+    void ChooseOther(OtherKind kind);
     double Seconds() const;
     void CreateD3D12();
     void ReleaseD3D12();
@@ -430,10 +434,19 @@ private:
     // Every graphics card the system lists, and the one the model moves to, which is empty without one. Read once at
     // the start: a card that goes away makes the other device fail, which brings the model back.
     std::vector<Adapter> adapters;
+    std::vector<winrt::com_ptr<IDXGIAdapter1>> adapterObjects;
     winrt::com_ptr<IDXGIAdapter1> otherAdapter;
     std::string otherName;
     std::string otherUnavailable;
     Placement placement;
+    // How the other card is picked, and the card picked under Depth's settings, by AdapterId. A test's card set by the
+    // environment is kept whatever the setting says.
+    OtherKind otherKind = OtherKind::Automatic;
+    OtherKind wantedKind = OtherKind::Automatic;
+    std::string picked;
+    bool pickedChanged = false;
+    bool chosen = false;
+    bool testedOther = false;
 
     // Direct3D 11, which Unishade's frames and DEPTH are opened on. Only the main thread uses it.
     winrt::com_ptr<ID3D11Device5> device;
@@ -606,6 +619,13 @@ Depth::Depth(const UnishadeHost& unishade) : host(unishade), directory(Wide(unis
     if (FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.put()))))
         throw std::runtime_error("Direct3D does not know the graphics card Unishade draws with.");
     ListAdapters(factory.get(), luid);
+    if (FILE* file = nullptr; _wfopen_s(&file, PickedFile().c_str(), L"r") == 0 && file)
+    {
+        char line[64] = "";
+        if (std::fgets(line, sizeof(line), file))
+            picked.assign(line, std::strcspn(line, "\r\n"));
+        std::fclose(file);
+    }
 
     winrt::com_ptr<ID3D11Device> created;
     winrt::com_ptr<ID3D11DeviceContext> createdContext;
@@ -671,12 +691,12 @@ Depth::~Depth()
             CloseHandle(handle);
 }
 
-// Lists the graphics cards and picks the one the model can move to. A card can run the model when Direct3D 12 can make
-// a device on it, which D3D12CreateDevice checks without making one. Whether DirectML and sharing across cards work
-// there shows only when the model is built on it, and a card that lacks them is not tried again.
+// Lists the graphics cards and what each is. A card can run the model when Direct3D 12 can make a device on it; the
+// device made here only asks whether the card shares memory with the processor, as one built into it does, and goes
+// again at once. Whether DirectML and sharing across cards work there shows only when the model is built on it, and a
+// card that lacks them is not tried again. ChooseOther then picks the card the model moves to.
 void Depth::ListAdapters(IDXGIFactory4* factory, const LUID& unishade)
 {
-    std::vector<winrt::com_ptr<IDXGIAdapter1>> found;
     for (UINT i = 0;; ++i)
     {
         winrt::com_ptr<IDXGIAdapter1> candidate;
@@ -687,17 +707,37 @@ void Depth::ListAdapters(IDXGIFactory4* factory, const LUID& unishade)
             continue;
         Adapter listed;
         listed.name = Narrow(desc.Description);
+        listed.vendorId = desc.VendorId;
+        listed.deviceId = desc.DeviceId;
+        listed.subsystemId = desc.SubSysId;
         listed.dedicatedMemory = desc.DedicatedVideoMemory;
+        listed.sharedMemory = desc.SharedSystemMemory;
         listed.unishade = desc.AdapterLuid.LowPart == unishade.LowPart && desc.AdapterLuid.HighPart == unishade.HighPart;
         listed.software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
-        listed.usable = !listed.software && SUCCEEDED(D3D12CreateDevice(candidate.get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr));
-        Log(UNISHADE_LOG_INFO, "Graphics card: %s, LUID %08lX:%08lX, %llu MB of its own%s%s%s.", listed.name.c_str(),
-            static_cast<unsigned long>(desc.AdapterLuid.HighPart), desc.AdapterLuid.LowPart, static_cast<unsigned long long>(listed.dedicatedMemory >> 20),
-            listed.unishade ? ", Unishade draws with it" : "", listed.software ? ", software" : "", listed.usable ? "" : ", no Direct3D 12");
+        bool coherent = false;
+        if (winrt::com_ptr<ID3D12Device> probe;
+            !listed.software && SUCCEEDED(D3D12CreateDevice(candidate.get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(probe.put()))))
+        {
+            listed.usable = true;
+            D3D12_FEATURE_DATA_ARCHITECTURE1 architecture{};
+            if (SUCCEEDED(probe->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &architecture, sizeof(architecture))))
+            {
+                listed.integrated = architecture.UMA;
+                coherent = architecture.CacheCoherentUMA;
+            }
+        }
+        Log(UNISHADE_LOG_INFO, "Graphics card: %s, %s, LUID %08lX:%08lX, %llu MB of its own and %llu MB shared%s%s%s%s.", listed.name.c_str(),
+            AdapterId(listed).c_str(), static_cast<unsigned long>(desc.AdapterLuid.HighPart), desc.AdapterLuid.LowPart,
+            static_cast<unsigned long long>(listed.dedicatedMemory >> 20), static_cast<unsigned long long>(listed.sharedMemory >> 20),
+            listed.unishade ? ", Unishade draws with it" : "", listed.software ? ", software" : "", !listed.usable && !listed.software ? ", no Direct3D 12" : "",
+            !listed.usable    ? ""
+            : coherent        ? ", built into the processor, with memory coherent with it"
+            : listed.integrated ? ", built into the processor"
+                              : ", dedicated");
         adapters.push_back(listed);
-        found.push_back(candidate);
+        adapterObjects.push_back(candidate);
     }
-    const int other = PickOther(adapters, otherUnavailable);
+    const int other = PickOther(adapters, OtherKind::Automatic, "", otherUnavailable);
     // For depth_check on a computer with one graphics card: the same card stands in for the other one. Direct3D 12 makes
     // one device per card, so this runs every copy, fence and heap of the path between two cards, though not its speed,
     // and it cannot show what a second card's own driver does.
@@ -708,11 +748,12 @@ void Depth::ListAdapters(IDXGIFactory4* factory, const LUID& unishade)
     char software[9] = "";
     if (GetEnvironmentVariableA("UNISHADE_DEPTH_OTHER", software, sizeof(software)) == 8 && std::strcmp(software, "software") == 0)
         for (size_t i = 0; i < adapters.size(); ++i)
-            if (adapters[i].software && SUCCEEDED(D3D12CreateDevice(found[i].get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr)))
+            if (adapters[i].software && SUCCEEDED(D3D12CreateDevice(adapterObjects[i].get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr)))
             {
-                otherAdapter = found[i];
+                otherAdapter = adapterObjects[i];
                 otherName = adapters[i].name + " (software, for testing)";
                 otherUnavailable.clear();
+                testedOther = true;
                 Log(UNISHADE_LOG_INFO, "UNISHADE_DEPTH_OTHER is software, so the model's other card is %s.", adapters[i].name.c_str());
                 return;
             }
@@ -722,13 +763,52 @@ void Depth::ListAdapters(IDXGIFactory4* factory, const LUID& unishade)
         otherAdapter = adapter;
         otherName = "Unishade's graphics card as the other one";
         otherUnavailable.clear();
+        testedOther = true;
         Log(UNISHADE_LOG_INFO, "UNISHADE_DEPTH_SAME_CARD is set, so the model's other card is Unishade's, as a simulation.");
-        return;
     }
-    if (other < 0)
+}
+
+// The file a card picked under Depth's settings is kept in, in Unishade's data folder: Unishade keeps only the settings
+// add-ons list, and a card can only be picked from the cards this computer has.
+std::wstring Depth::PickedFile() const
+{
+    return Wide(host.dataFolder ? host.dataFolder : "") + L"Depth graphics card.txt";
+}
+
+// Picks the card the model moves to, as the Other graphics card setting says. Only between runs: an engine on another
+// card than the one picked goes the next time the worker is asked for the model. A new card starts with no failures
+// and no measurements, since the old card's said nothing about it.
+void Depth::ChooseOther(OtherKind kind)
+{
+    // The worker reads the other card and its name while it is busy, so a new pick waits for a later frame.
+    if (testedOther || busy || (kind == otherKind && pickedChanged == false && chosen))
         return;
-    otherAdapter = found[other];
-    otherName = adapters[other].name;
+    const bool first = !chosen;
+    otherKind = kind;
+    pickedChanged = false;
+    chosen = true;
+    std::string reason;
+    const int index = PickOther(adapters, kind, picked, reason);
+    winrt::com_ptr<IDXGIAdapter1> next = index >= 0 ? adapterObjects[index] : nullptr;
+    const bool changed = next != otherAdapter;
+    // The log says what was picked the first time and whenever that changes, which is what reports of problems need.
+    if (!first && !changed && reason == otherUnavailable)
+        return;
+    otherUnavailable = reason;
+    if (index >= 0)
+        Log(UNISHADE_LOG_INFO, "The other graphics card is %s.", adapters[index].name.c_str());
+    else
+        Log(UNISHADE_LOG_INFO, "There is no other graphics card for the model: %s", reason.c_str());
+    if (!changed)
+        return;
+    otherAdapter = next;
+    otherName = index >= 0 ? adapters[index].name : std::string();
+    placement = Placement();
+    if (requestOther)
+    {
+        modelWidth = modelHeight = 0;
+        lastInput.reset();
+    }
 }
 
 double Depth::Seconds() const
@@ -919,6 +999,7 @@ std::unique_ptr<Engine> Depth::CreateOtherEngine()
         throw Incompatible("There is no other graphics card.");
     auto made = std::make_unique<Engine>();
     made->other = true;
+    made->adapter = otherAdapter.get();
     Act(Fault::OtherDevice, loads, "DirectX 12 is unavailable on the other graphics card.");
     if (FAILED(D3D12CreateDevice(otherAdapter.get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(made->device.put()))))
         throw Incompatible("DirectX 12 is unavailable on " + otherName + ".");
@@ -1349,7 +1430,9 @@ void Depth::Worker()
             if (!d3d12)
                 CreateD3D12();
             // An engine on the wrong card, a removed one or for another size goes before the model is built again.
-            if (!inputValue && engine && (engine->other != requestOther || engine->Removed() || engine->width != width || engine->height != height))
+            if (!inputValue && engine &&
+                (engine->other != requestOther || (engine->other && engine->adapter != otherAdapter.get()) || engine->Removed() ||
+                 engine->width != width || engine->height != height))
             {
                 Retire(std::move(engine));
                 runsOnOther = false;
@@ -1764,6 +1847,7 @@ void Depth::Frame(const UnishadeFrame& frame)
         context->ClearUnorderedAccessViewFloat(depthTarget.get(), farPlane);
     }
     CollectFrameTimers(false);
+    wantedKind = static_cast<OtherKind>(std::clamp(static_cast<int>(frame.settings[kOtherGpuSetting][0]), 0, 3));
     const auto choice = static_cast<GpuChoice>(std::clamp(static_cast<int>(frame.settings[kModelGpuSetting][0]), 0, 2));
     Update(color.get(), frame.picture, LongestSide(frame), choice, frame.settings[kModelGpuWaitSetting][0]);
     EndFrameTimer();
@@ -1906,6 +1990,7 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
 
     // Only between runs, so a run never has its model moved under it. Building the model again keeps DEPTH as it is
     // meanwhile, so moving it does not flash. While the other card still has work it was given, it is not used again.
+    ChooseOther(wantedKind);
     placement.SetUnavailable(otherRetired ? otherName + " is still finishing work it was given." : otherUnavailable);
     const bool available = otherAdapter && !otherRetired;
     const bool other = placement.Decide(choice, limitMs, available, Seconds()) == Where::Other;
@@ -1956,15 +2041,62 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
 void Depth::Ui(const UnishadeUi& ui)
 {
     ui.heading(&ui, "Graphics cards");
-    for (const Adapter& listed : adapters)
+    for (size_t i = 0; i < adapters.size(); ++i)
     {
-        const char* role = listed.unishade              ? "Unishade draws with it."
-                           : listed.software            ? "Drawn by the processor, so the model does not run on it."
-                           : !listed.usable             ? "It has no DirectX 12, so the model cannot run on it."
-                           : listed.name == otherName ? "The model can run on it."
-                                                        : "Another card has more memory of its own, so the model runs there instead.";
-        const std::string line = listed.name + ": " + role;
-        ui.text(&ui, line.c_str());
+        const Adapter& listed = adapters[i];
+        const char* kind = listed.software ? "software" : !listed.usable ? "no DirectX 12" : listed.integrated ? "built into the processor" : "dedicated";
+        const char* role = listed.unishade                          ? "Unishade draws with it."
+                           : listed.software                        ? "Drawn by the processor, so the model does not run on it."
+                           : !listed.usable                         ? "The model cannot run on it."
+                           : adapterObjects[i] == otherAdapter      ? "The model can move to it."
+                                                                    : "The Other graphics card setting picks another card.";
+        // What the system lets it use now, which can be less than it has while other programs hold some.
+        char budget[96] = "";
+        if (winrt::com_ptr<IDXGIAdapter3> current = adapterObjects[i].try_as<IDXGIAdapter3>())
+        {
+            DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+            if (SUCCEEDED(current->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)))
+                std::snprintf(budget, sizeof(budget), ", %llu of %llu MB in use", static_cast<unsigned long long>(local.CurrentUsage >> 20),
+                              static_cast<unsigned long long>(local.Budget >> 20));
+        }
+        char line[512];
+        std::snprintf(line, sizeof(line), "%s (%s%s): %s", listed.name.c_str(), kind, budget, role);
+        ui.text(&ui, line);
+    }
+    // The cards the model can move to, to pick from when the setting asks for a picked one. Picking saves it at once.
+    // None comes first, and stands for a saved card this computer no longer has, so the saved pick is only replaced
+    // when the user picks another.
+    if (otherKind == OtherKind::Picked && !testedOther)
+    {
+        std::string choices = "None";
+        choices += '\0';
+        std::vector<std::string> ids;
+        int32_t value = 0;
+        for (const Adapter& listed : adapters)
+            if (!listed.unishade && !listed.software && listed.usable)
+            {
+                ids.push_back(AdapterId(listed));
+                if (ids.back() == picked)
+                    value = static_cast<int32_t>(ids.size());
+                choices += listed.name + (listed.integrated ? " (built into the processor)" : " (dedicated)");
+                choices += '\0';
+            }
+        choices += '\0';
+        if (ids.empty())
+            ui.text(&ui, "There is no other graphics card to pick.");
+        else if (ui.choice(&ui, "Picked graphics card", &value, choices.c_str()))
+        {
+            picked = value > 0 ? ids[std::min(static_cast<size_t>(value), ids.size()) - 1] : std::string();
+            pickedChanged = true;
+            FILE* file = nullptr;
+            if (_wfopen_s(&file, PickedFile().c_str(), L"w") == 0 && file)
+            {
+                std::fprintf(file, "%s\n", picked.c_str());
+                std::fclose(file);
+            }
+            else
+                lastFailure = "The graphics card picked could not be saved, so it has to be picked again when Unishade starts.";
+        }
     }
     const std::string where = requestOther != runsOnOther
                                   ? "The model is moving to " + (requestOther ? otherName : std::string("Unishade's graphics card")) + "."

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <string>
 #include <vector>
@@ -28,23 +29,59 @@ enum class Where
     Other,
 };
 
+// The choices of the "Other graphics card" setting, in its order: which card the model moves to.
+enum class OtherKind
+{
+    Automatic = 0,  // a dedicated one when there is one, otherwise the one built into the processor
+    Integrated = 1, // the one built into the processor
+    Dedicated = 2,  // one with memory of its own
+    Picked = 3,     // the one picked in Depth's controls, saved by its identity
+};
+
 // A graphics card as the system lists it.
 struct Adapter
 {
     std::string name;
-    uint64_t dedicatedMemory = 0; // bytes of its own memory, which integrated graphics cards have little of
+    uint32_t vendorId = 0; // PCI identity, which stays the same across restarts and driver updates, unlike the LUID
+    uint32_t deviceId = 0;
+    uint32_t subsystemId = 0;
+    uint64_t dedicatedMemory = 0; // bytes of its own memory
+    uint64_t sharedMemory = 0;    // bytes of the processor's memory it can use
     bool unishade = false;        // the one Unishade draws with
     bool software = false;        // drawn by the processor, such as Microsoft's Basic Render Driver
     bool usable = false;          // it can make the device the model runs on
+    // It shares memory with the processor, as Direct3D 12 says of a card built into it, whatever memory of its own it
+    // reports. Only known for usable cards.
+    bool integrated = false;
 };
 
-// The card the model runs on when it leaves Unishade's: of the usable hardware cards other than Unishade's, the one
-// with the most memory of its own, which is the faster one where a computer has a dedicated and an integrated card.
-// -1 when there is none, with why in reason.
-inline int PickOther(const std::vector<Adapter>& adapters, std::string& reason)
+// How a card is saved when it is picked: its PCI identity, so the same card is found after a restart, whatever its LUID
+// and its place in the list. Two of the same model in one computer cannot be told apart this way, and the first is
+// taken.
+inline std::string AdapterId(const Adapter& adapter)
+{
+    char text[32];
+    std::snprintf(text, sizeof(text), "%04X:%04X:%08X", adapter.vendorId, adapter.deviceId, adapter.subsystemId);
+    return text;
+}
+
+// The card the model runs on when it leaves Unishade's, as kind says, of the usable hardware cards other than
+// Unishade's. Of several that fit, the one with the most memory of its own. Automatic takes a dedicated card over one
+// built into the processor, which is usually slower, until the model is measured on them. -1 when none fits, with why
+// in reason.
+inline int PickOther(const std::vector<Adapter>& adapters, OtherKind kind, const std::string& picked, std::string& reason)
 {
     int best = -1;
-    bool sawOther = false;
+    bool sawOther = false, sawUsable = false;
+    const auto better = [&](size_t i) {
+        if (best < 0)
+            return true;
+        const Adapter& a = adapters[i];
+        const Adapter& b = adapters[best];
+        if (kind == OtherKind::Automatic && a.integrated != b.integrated)
+            return !a.integrated;
+        return a.dedicatedMemory > b.dedicatedMemory;
+    };
     for (size_t i = 0; i < adapters.size(); ++i)
     {
         const Adapter& adapter = adapters[i];
@@ -53,12 +90,27 @@ inline int PickOther(const std::vector<Adapter>& adapters, std::string& reason)
         sawOther = true;
         if (!adapter.usable)
             continue;
-        if (best < 0 || adapter.dedicatedMemory > adapters[best].dedicatedMemory)
+        sawUsable = true;
+        const bool fits = kind == OtherKind::Automatic || (kind == OtherKind::Integrated && adapter.integrated) ||
+                          (kind == OtherKind::Dedicated && !adapter.integrated) || (kind == OtherKind::Picked && AdapterId(adapter) == picked);
+        if (fits && better(i))
             best = static_cast<int>(i);
     }
-    if (best < 0)
-        reason = sawOther ? "No other graphics card can run the model." : "This computer has no other graphics card.";
-    return best;
+    if (best >= 0)
+        return best;
+    if (!sawOther)
+        reason = "This computer has no other graphics card.";
+    else if (!sawUsable)
+        reason = "No other graphics card can run the model.";
+    else if (kind == OtherKind::Integrated)
+        reason = "This computer has no other graphics card built into the processor that can run the model.";
+    else if (kind == OtherKind::Dedicated)
+        reason = "This computer has no other dedicated graphics card that can run the model.";
+    else if (picked.empty())
+        reason = "No graphics card is picked under Depth's settings.";
+    else
+        reason = "The graphics card picked under Depth's settings is not in this computer any more, or cannot run the model.";
+    return -1;
 }
 
 // Moves the model between the cards as GpuChoice says. Automatic starts on the other card, since what runs there costs

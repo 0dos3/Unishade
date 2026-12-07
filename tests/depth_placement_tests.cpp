@@ -18,6 +18,29 @@ bool Check(bool condition, const char* message)
     return condition;
 }
 
+enum Role
+{
+    Other,
+    Unishade,
+    Software,
+    Unusable,
+    Integrated,
+};
+
+Adapter Card(const char* name, uint64_t memory, Role role, uint32_t device = 1)
+{
+    Adapter card;
+    card.name = name;
+    card.vendorId = 0x10DE;
+    card.deviceId = device;
+    card.dedicatedMemory = memory;
+    card.unishade = role == Unishade;
+    card.software = role == Software;
+    card.usable = role != Unusable;
+    card.integrated = role == Integrated;
+    return card;
+}
+
 // Feeds estimates that each took latencyMs, enough for Automatic to decide.
 void Feed(Placement& placement, double latencyMs)
 {
@@ -32,17 +55,41 @@ int main()
 
     // Picking the other card.
     std::string reason;
-    ok &= Check(depth::PickOther({}, reason) == -1 && !reason.empty(), "no cards leaves nothing to pick, and says why");
-    const std::vector<Adapter> single = { { "Dedicated", 8ull << 30, true, false, true }, { "Basic Render", 0, false, true, true } };
-    ok &= Check(depth::PickOther(single, reason) == -1 && reason == "This computer has no other graphics card.",
+    using depth::OtherKind;
+    using depth::PickOther;
+    ok &= Check(PickOther({}, OtherKind::Automatic, "", reason) == -1 && !reason.empty(), "no cards leaves nothing to pick, and says why");
+    const std::vector<Adapter> single = { Card("Dedicated", 8ull << 30, Unishade), Card("Basic Render", 0, Software) };
+    ok &= Check(PickOther(single, OtherKind::Automatic, "", reason) == -1 && reason == "This computer has no other graphics card.",
                 "Unishade's card and a software one are never picked");
-    const std::vector<Adapter> unusable = { { "Dedicated", 8ull << 30, true, false, true }, { "Old", 0, false, false, false } };
-    ok &= Check(depth::PickOther(unusable, reason) == -1 && reason == "No other graphics card can run the model.",
+    const std::vector<Adapter> unusable = { Card("Dedicated", 8ull << 30, Unishade), Card("Old", 0, Unusable) };
+    ok &= Check(PickOther(unusable, OtherKind::Automatic, "", reason) == -1 && reason == "No other graphics card can run the model.",
                 "a card that cannot run the model is not picked, and the reason says it is there");
-    const std::vector<Adapter> three = { { "Integrated", 512ull << 20, false, false, true },
-                                         { "Dedicated", 8ull << 30, true, false, true },
-                                         { "Second dedicated", 6ull << 30, false, false, true } };
-    ok &= Check(depth::PickOther(three, reason) == 2, "of several other cards, the one with the most memory of its own is picked");
+
+    // A card built into the processor that reports more memory of its own than a dedicated one, as some do from what
+    // the firmware sets aside, is still told apart by sharing the processor's memory.
+    const std::vector<Adapter> three = { Card("Integrated", 12ull << 30, Integrated, 2), Card("Dedicated", 8ull << 30, Unishade, 3),
+                                         Card("Second dedicated", 6ull << 30, Other, 4) };
+    ok &= Check(PickOther(three, OtherKind::Automatic, "", reason) == 2, "automatic takes a dedicated card over a built-in one, whatever their memory");
+    ok &= Check(PickOther(three, OtherKind::Integrated, "", reason) == 0, "built in is asked for");
+    ok &= Check(PickOther(three, OtherKind::Dedicated, "", reason) == 2, "dedicated is asked for");
+    ok &= Check(PickOther(three, OtherKind::Picked, depth::AdapterId(three[0]), reason) == 0, "a picked card is found by its identity");
+    ok &= Check(PickOther(three, OtherKind::Picked, depth::AdapterId(three[1]), reason) == -1, "Unishade's own card cannot be picked as the other");
+    ok &= Check(PickOther(three, OtherKind::Picked, "10DE:9999:00000000", reason) == -1 &&
+                    reason.find("not in this computer any more") != std::string::npos,
+                "a picked card that is gone says so");
+    ok &= Check(PickOther(three, OtherKind::Picked, "", reason) == -1 && reason.find("No graphics card is picked") != std::string::npos,
+                "with none picked, it says so");
+
+    const std::vector<Adapter> laptop = { Card("Integrated", 128ull << 20, Integrated, 2), Card("Dedicated", 8ull << 30, Unishade, 3) };
+    ok &= Check(PickOther(laptop, OtherKind::Automatic, "", reason) == 0, "with only a built-in card besides Unishade's, automatic takes it");
+    ok &= Check(PickOther(laptop, OtherKind::Dedicated, "", reason) == -1 && reason.find("no other dedicated") != std::string::npos,
+                "asking for a dedicated card a laptop lacks says so");
+    const std::vector<Adapter> twoDedicated = { Card("Dedicated", 8ull << 30, Unishade, 3), Card("Smaller", 4ull << 30, Other, 4),
+                                                Card("Larger", 6ull << 30, Other, 5) };
+    ok &= Check(PickOther(twoDedicated, OtherKind::Automatic, "", reason) == 2, "of two of a kind, the one with more memory of its own");
+    ok &= Check(PickOther(twoDedicated, OtherKind::Integrated, "", reason) == -1 && reason.find("built into the processor") != std::string::npos,
+                "asking for a built-in card a desktop lacks says so");
+    ok &= Check(depth::AdapterId(Card("A", 0, Other, 0x21C4)) == "10DE:21C4:00000000", "the identity reads as vendor, device and subsystem");
 
     // The setting decides, as long as the other card is there.
     Placement fixed;
