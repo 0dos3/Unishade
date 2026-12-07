@@ -662,17 +662,18 @@ void BlockSearch(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 }
 
 // DEPTH for the frame now from the whole picture's motion alone: the anchor moved by how far the picture moved since the
-// anchor's frame. Where the motion is not trusted, or the moved place falls outside the anchor, as where something came
-// in from the edge, the anchor stays as it was there, which is the depth Depth shows without this.
+// anchor's frame. Where the moved place falls outside the anchor, as where something came in from the edge, there is no
+// depth for it, and the nearest at the anchor's edge is taken: what just came into view mostly goes on from what was
+// beside it, and that was closer to the depth at rest on a pan than the unmoved anchor was. Where the motion is not
+// trusted, the anchor stays as it was, which is the depth Depth shows without this.
 [numthreads(16, 16, 1)]
 void ReprojectWhole(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= SourceSize))
         return;
     float4 motion = Motion[0];
-    int2 from = int2(id.xy) + int2(round(motion.xy));
-    bool inside = motion.z > 0 && all(from >= 0) && all(from < int2(SourceSize));
-    Depth[id.xy] = Anchor.Load(int3(inside ? from : int2(id.xy), 0));
+    int2 from = clamp(int2(id.xy) + int2(round(motion.xy)), 0, int2(SourceSize) - 1);
+    Depth[id.xy] = Anchor.Load(int3(motion.z > 0 ? from : int2(id.xy), 0));
 }
 
 // The luminance at a place in the frame's pixels, between the luminance pixels around it.
@@ -695,8 +696,8 @@ static const float Unmatched = 0.04;
 // edge of a block can belong to the block beside it, so the motions of its block and of the eight around it are each
 // tried, and the one that brings the most alike luminance from the anchor's frame is taken. Where none brings anything
 // alike, which is mostly ground that came into view, the farthest depth they bring is taken, since what came into view
-// was behind. Where no motion is trusted, or every moved place falls outside the anchor, as where something came in
-// from the edge, the anchor stays as it was there, which is the depth Depth shows without this. Most pixels' blocks
+// was behind. A moved place outside the anchor takes the nearest at its edge, as in ReprojectWhole. Where no motion is
+// trusted, the anchor stays as it was there, which is the depth Depth shows without this. Most pixels' blocks
 // all move alike, so a motion that brings the same place as the pixel's own block's is not tried again, and with only
 // one place to bring from no luminance is compared, which keeps a pan as cheap as moving the whole picture.
 // A block and the eight around it, the block itself first, so the others are compared with it.
@@ -717,8 +718,8 @@ void Reproject(uint3 id : SV_DispatchThreadID)
         if (any(neighbour < 0) || any(neighbour >= int2(blocks)))
             continue;
         float4 motion = Motion[FirstBlock + neighbour.y * blocks.x + neighbour.x];
-        int2 from = int2(id.xy) + int2(round(motion.xy));
-        if (motion.z <= 0 || any(from < 0) || any(from >= int2(SourceSize)) || (count > 0 && all(from == places[0])))
+        int2 from = clamp(int2(id.xy) + int2(round(motion.xy)), 0, int2(SourceSize) - 1);
+        if (motion.z <= 0 || (count > 0 && all(from == places[0])))
             continue;
         places[count++] = from;
     }
@@ -1278,6 +1279,9 @@ private:
     unsigned long long sceneCuts = 0;
     // How many frames Pick found each verdict for, from Trusted to Unexplained, as the shaders' Trusted says.
     std::array<unsigned long long, 5> verdicts{};
+    // Summed over frames with trusted motion, the share of the picture the whole picture's motion brings from beyond the
+    // anchor's edge, where there is no depth to move and the anchor's edge is stretched instead.
+    double beyondEdge = 0;
     // Whether an estimate was offered to the anchor for these images. Whether one was usable, and so whether the anchor
     // holds anything, only the graphics card knows, in the motion buffer's anchor record, so nothing waits to read it.
     bool anchorOffered = false;
@@ -3221,6 +3225,12 @@ void Depth::CollectMotion()
         const int verdict = static_cast<int>(found[2]);
         if (verdict <= 1 && verdict >= -3)
             ++verdicts[static_cast<size_t>(1 - verdict)];
+        if (verdict == 1)
+        {
+            const double across = std::max(0.0, 1 - std::abs(std::round(found[0])) / static_cast<double>(sourceWidth));
+            const double down = std::max(0.0, 1 - std::abs(std::round(found[1])) / static_cast<double>(sourceHeight));
+            beyondEdge += 1 - across * down;
+        }
         if (read.scene == scene && cutFinder.Add(verdict == -3))
             Cut();
     }
@@ -3672,7 +3682,9 @@ void Depth::LogFigures()
     // so those are counted apart and not taken as usable.
     if (motion)
         Log(UNISHADE_LOG_INFO, "Of the frames whose motion was read, %llu were trusted, %llu ambiguous, %llu too flat, %llu moved further than the "
-                               "search reaches and %llu matched nothing.", verdicts[0], verdicts[1], verdicts[2], verdicts[3], verdicts[4]);
+                               "search reaches and %llu matched nothing. On the trusted ones, %.2f%% of the picture had come into view at "
+                               "its edge since the last estimate's frame, on average, and took the depth at the edge of that frame's.",
+            verdicts[0], verdicts[1], verdicts[2], verdicts[3], verdicts[4], verdicts[0] ? 100 * beyondEdge / verdicts[0] : 0.0);
     if (motion)
         Log(UNISHADE_LOG_INFO, "Depth followed motion on %llu of %llu frames, %s, and found %llu scene cuts.", static_cast<unsigned long long>(tracked),
             static_cast<unsigned long long>(framesSeen), colorView ? "reading Unishade's frame" : "from a copy of Unishade's frame", sceneCuts);
