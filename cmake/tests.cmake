@@ -30,9 +30,9 @@ if(WIN32)
     # The test's names outside ASCII are UTF-8 in the source.
     target_compile_options(old_settings_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
 
-    # Where the Depth add-on runs its model, which of its results it keeps, the failures it can act out and the figures it
-    # keeps, which need no graphics card to check.
-    foreach(name depth_placement_tests depth_job_tests depth_fault_tests depth_stats_tests)
+    # Where the Depth add-on runs its model and at which precision, which of its results it keeps, the failures it can
+    # act out and the figures it keeps, which need no graphics card to check.
+    foreach(name depth_placement_tests depth_job_tests depth_fault_tests depth_stats_tests depth_precision_tests)
         unishade_test(${name})
         target_include_directories(${name} PRIVATE "${CMAKE_SOURCE_DIR}/addons")
         target_compile_options(${name} PRIVATE /W4 /permissive- /EHsc)
@@ -70,7 +70,7 @@ target_compile_options(version_tests PRIVATE -Wall -Wextra)
 unishade_test(releases_tests)
 target_compile_options(releases_tests PRIVATE -Wall -Wextra)
 
-foreach(name depth_placement_tests depth_job_tests depth_fault_tests depth_stats_tests)
+foreach(name depth_placement_tests depth_job_tests depth_fault_tests depth_stats_tests depth_precision_tests)
     unishade_test(${name})
     target_include_directories(${name} PRIVATE "${CMAKE_SOURCE_DIR}/addons")
     target_compile_options(${name} PRIVATE -Wall -Wextra)
