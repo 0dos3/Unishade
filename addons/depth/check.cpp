@@ -32,7 +32,7 @@
 // card before each frame, on a device of its own, sized to take MS milliseconds alone, and says how long it took with
 // Depth running, which is how much Depth holds a game up. --wait-depth 0 starts measuring after five seconds even when
 // no depth arrived, for an other card whose depth never does. --precision sets Model precision: 0 for automatic, 1 for half\r
-// and 2 for full. --rate sets Most estimates a second, 0 for no limit. --deadline counts the frames whose game work took\r
+// and 2 for full. --rate sets Most estimates a second, 0 for no limit, and left out keeps the add-on's default. --deadline counts the frames whose game work took\r
 // longer than MS, as frames a game would have missed. --csv adds a line of figures for each run to a file.
 
 #include <unishade_addon.h>
@@ -445,7 +445,7 @@ int Main(int argc, wchar_t** argv)
     if (folder.back() != '\\' && folder.back() != '/')
         folder += '\\';
     int width = 1280, height = 720, frames = 120, hold = 60, scroll = 4, fps = 60, cutAt = -1, repeat = 1, generationAt = -1, detailAt = -1;
-    float detail = 1, gpu = 0, otherCard = 0, precision = 0, rate = 0, dark = 0, grain = 0, laterDetail = 1;
+    float detail = 1, gpu = 0, otherCard = 0, precision = 0, rate = -1, dark = 0, grain = 0, laterDetail = 1;
     bool hud = false, performance = false, waitDepth = true;
     double loadTarget = 0, deadline = 0;
     const wchar_t* csvFile = nullptr;
@@ -660,7 +660,8 @@ int Main(int argc, wchar_t** argv)
         if (settings.size() > 5)
         {
             settings[4][0] = precision;
-            settings[5][0] = rate;
+            if (rate >= 0)
+                settings[5][0] = rate;
         }
 
         std::vector<uint8_t> picture(size_t(width) * height * 4);

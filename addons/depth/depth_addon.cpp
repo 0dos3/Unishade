@@ -954,7 +954,7 @@ private:
     // next request measures from. Negative when there was none, or the request in between came to nothing.
     double requestAt = -1;
     double publishAt = -1;
-    int mostEstimates = 0;  // Most estimates a second, 0 for no limit
+    int mostEstimates = 10;  // Most estimates a second, 0 for no limit
     double lastJobAt = -1;  // when the last input was handed to the worker
     uint64_t heldBack = 0;  // frames not estimated because the limit had not passed
     double lastFrameAt = -1;

@@ -51,7 +51,7 @@ inline const UnishadeSetting kSettings[] = {
       "Which export of the model runs. Automatic times both the first time the model runs on a graphics card and keeps "
       "the faster. Both estimate the same depth." },
     // Windows only so far, since the add-on on macOS schedules its model apart.
-    { "MostEstimates", "Most estimates a second", UNISHADE_SETTING_INTEGER, { 0 }, 0, 60, nullptr,
+    { "MostEstimates", "Most estimates a second", UNISHADE_SETTING_INTEGER, { 10 }, 0, 60, nullptr,
       "Depth estimates no more often than this, which leaves more of the graphics card to the game. 0 estimates as often "
       "as the model can. A picture that stops changing is never estimated again, whatever this is." },
 #endif

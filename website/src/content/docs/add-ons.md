@@ -58,7 +58,7 @@ On Windows, Depth downloads its model twice, with half-precision weights and wit
 
 The settings say which one the model runs with. Its file is twice the size, but the full-precision one took only about a fifth more of the graphics card's memory where it was measured, since most of that memory holds the model's work rather than its weights.
 
-**Most estimates a second** keeps Depth from estimating more often than that, which leaves more of the graphics card to the game. At 0, the default, Depth estimates as often as the model can. A picture that stops changing isn't estimated again either way, and after a game or capture switch the first estimate comes at once.
+**Most estimates a second** keeps Depth from estimating more often than that, which leaves more of the graphics card to the game. The default is 10. On a GTX 1660 SUPER, that held a 60 fps game back about half as often as no limit did, for depth about 13 ms older. At 0, Depth estimates as often as the model can. A picture that stops changing isn't estimated again either way, and after a game or capture switch the first estimate comes at once.
 
 On Windows, Depth checks every result on the graphics card before effects see it. A result that can't be used leaves depth as it was, and the log says so.
 
