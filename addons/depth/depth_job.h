@@ -18,16 +18,36 @@ struct JobKey
     int modelWidth = 0;
     int modelHeight = 0;
     unsigned resources = 0; // the version of the textures the model's input and output go through
+    uint64_t scene = 0;     // counted up at each scene cut Depth finds within the same images
 };
 
 // Whether a finished estimate can become DEPTH for what Unishade shows now. The picture may have moved on, since depth
 // always trails it while the model runs. Everything else has to be the same: a result made for other images, another
-// size or other textures would be drawn into images it does not belong to, such as a new game's after a switch.
+// size or other textures would be drawn into images it does not belong to, such as a new game's after a switch, and
+// one from before a scene cut would be depth of another scene.
 inline bool Publishable(const JobKey& job, const JobKey& now)
 {
     return job.generation == now.generation && job.sourceWidth == now.sourceWidth && job.sourceHeight == now.sourceHeight &&
-           job.modelWidth == now.modelWidth && job.modelHeight == now.modelHeight && job.resources == now.resources;
+           job.modelWidth == now.modelWidth && job.modelHeight == now.modelHeight && job.resources == now.resources && job.scene == now.scene;
 }
+
+// Finds a scene cut from what the motion search said of each frame it followed: a frame that matches the depth's frame
+// poorly at every shift says little alone, since a flash or a fast pan can do that too, so it takes this many in a
+// row, and then starts counting again.
+struct CutFinder
+{
+    static constexpr unsigned kRun = 2;
+    unsigned run = 0;
+
+    bool Add(bool unexplained)
+    {
+        run = unexplained ? run + 1 : 0;
+        if (run < kRun)
+            return false;
+        run = 0;
+        return true;
+    }
+};
 
 // What the check of one result found, read a few frames after it became DEPTH, with what it was made with.
 struct Verdict

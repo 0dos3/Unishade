@@ -43,6 +43,16 @@ int main()
     JobKey remade = job;
     remade.resources = 8;
     ok &= Check(!Publishable(job, remade), "a result in textures made again is dropped");
+    JobKey cut = job;
+    cut.scene = 1;
+    ok &= Check(!Publishable(job, cut), "a result from before a scene cut is dropped");
+
+    // Scene cuts.
+    depth::CutFinder finder;
+    ok &= Check(!finder.Add(true), "one frame that matches nothing is not yet a cut");
+    ok &= Check(!finder.Add(false), "a frame that matches starts over");
+    ok &= Check(!finder.Add(true) && finder.Add(true), "two in a row are a cut");
+    ok &= Check(!finder.Add(true), "and counting starts again after one");
 
     // Stages that go on too long.
     ok &= Check(CheckStall(JobState::Idle, 1e6, -1) == Stall::None, "an idle worker is never stalled");

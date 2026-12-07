@@ -1131,6 +1131,7 @@ private:
     void Track();
     void ForgetAnchor();
     void CollectMotion();
+    void Cut();
     void Reject(const Check& check);
     // How many blocks BlockSearch finds the motion of.
     UINT Blocks() const { return ((lumaWidth + kBlockLuma - 1) / kBlockLuma) * ((lumaHeight + kBlockLuma - 1) / kBlockLuma); }
@@ -1256,14 +1257,19 @@ private:
     bool anchorChanged = false;
     // The frame as Track reads it, when Unishade's texture can be read by a shader, and otherwise a copy of it.
     winrt::com_ptr<ID3D11ShaderResourceView> colorView;
-    // What Pick found, read a few frames later without waiting.
+    // Copies of what Pick found, read a few frames later without waiting, to find scene cuts, as CutFinder says. The
+    // scene is counted up at each, so estimates of the scene before are not made DEPTH.
     struct MotionRead
     {
         winrt::com_ptr<ID3D11Buffer> staging;
         bool pending = false;
+        uint64_t scene = 0;
     };
     std::array<MotionRead, 4> motionReads;
     size_t nextMotionRead = 0;
+    CutFinder cutFinder;
+    uint64_t scene = 0;
+    unsigned long long sceneCuts = 0;
     // How many frames Pick found each verdict for, from Trusted to Unexplained, as the shaders' Trusted says.
     std::array<unsigned long long, 5> verdicts{};
     // Whether an estimate was offered to the anchor for these images. Whether one was usable, and so whether the anchor
@@ -3183,7 +3189,8 @@ void Depth::Reject(const Check& check)
         }
 }
 
-// Reads the copies of Pick's verdicts that are done, oldest first, without waiting, and counts them.
+// Reads the copies of Pick's verdicts that are done, oldest first, without waiting, and takes two frames in a row that
+// no motion explains as a scene cut, as CutFinder says. The shaders' Unexplained is -3.
 void Depth::CollectMotion()
 {
     for (size_t n = 0; n < motionReads.size(); ++n)
@@ -3204,6 +3211,30 @@ void Depth::CollectMotion()
         const int verdict = static_cast<int>(found[2]);
         if (verdict <= 1 && verdict >= -3)
             ++verdicts[static_cast<size_t>(1 - verdict)];
+        if (read.scene == scene && cutFinder.Add(verdict == -3))
+            Cut();
+    }
+}
+
+// A scene cut: the anchor is depth of the scene before, so it is no longer moved, the depth scale starts over, and the
+// next estimate starts at once, while any in flight is dropped when done. DEPTH keeps what it last was until then,
+// rather than going to the far plane, which would turn effects off for a few frames whenever a flash or a change of
+// light is taken for a cut.
+void Depth::Cut()
+{
+    ++scene;
+    if (++sceneCuts <= 20)
+        Log(UNISHADE_LOG_INFO, "The picture changed in a way no motion explains for %u frames in a row, so Depth takes it as a scene cut and "
+                               "estimates the new scene at once.", CutFinder::kRun);
+    lastInput.reset();
+    publishedFrom = -1;
+    publishedSerial = 0;
+    usableAt = -1;
+    ForgetAnchor();
+    if (stateTarget)
+    {
+        const UINT zero[4] = {};
+        context->ClearUnorderedAccessViewUint(stateTarget.get(), zero);
     }
 }
 
@@ -3627,8 +3658,8 @@ void Depth::LogFigures()
         Log(UNISHADE_LOG_INFO, "Of the frames whose motion was read, %llu were trusted, %llu ambiguous, %llu too flat, %llu moved further than the "
                                "search reaches and %llu matched nothing.", verdicts[0], verdicts[1], verdicts[2], verdicts[3], verdicts[4]);
     if (motion)
-        Log(UNISHADE_LOG_INFO, "Depth followed motion on %llu of %llu frames, %s.", static_cast<unsigned long long>(tracked),
-            static_cast<unsigned long long>(framesSeen), colorView ? "reading Unishade's frame" : "from a copy of Unishade's frame");
+        Log(UNISHADE_LOG_INFO, "Depth followed motion on %llu of %llu frames, %s, and found %llu scene cuts.", static_cast<unsigned long long>(tracked),
+            static_cast<unsigned long long>(framesSeen), colorView ? "reading Unishade's frame" : "from a copy of Unishade's frame", sceneCuts);
     Log(UNISHADE_LOG_INFO, "Since starting: %llu results were made into DEPTH, of which their checks found %llu usable and %llu unusable, which "
                            "left DEPTH as it was, and %llu checks were not read because all four places for them were in use, and %llu because "
                            "the device was lost. %llu frames were skipped while the model ran, %llu were held back by Most estimates a second, "
@@ -3682,6 +3713,9 @@ void Depth::Open(const UnishadeFrame& frame)
     publishedFrom = -1;
     publishedSerial = 0;
     ForgetAnchor();
+    // What motion found in the images before says nothing about cuts in these.
+    ++scene;
+    cutFinder = {};
     usableAt = -1;
     if (stateTarget)
     {
@@ -3850,7 +3884,7 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
             // Nothing is left to publish to after the device was lost.
             if (jobValue && slots[0].input && !D3D12Removed())
             {
-                const JobKey now{ generation, picture, desc.Width, desc.Height, width, height, version };
+                const JobKey now{ generation, picture, desc.Width, desc.Height, width, height, version, scene };
                 if (!Publishable(job, now))
                 {
                     ++discarded;
@@ -3988,7 +4022,7 @@ void Depth::Update(ID3D11Texture2D* source, uint64_t picture, int longest, GpuCh
     // Nothing is in flight, so either slot is free; taking turns keeps the order the same as with one waiting.
     const size_t slot = 1 - jobSlot;
     const uint64_t value = Prepare(source, slot);
-    job = JobKey{ generation, picture, desc.Width, desc.Height, width, height, version };
+    job = JobKey{ generation, picture, desc.Width, desc.Height, width, height, version, scene };
     lastSeen = picture;
     Request(value, slot);
     lastInput = picture;
@@ -4034,12 +4068,13 @@ void Depth::Track()
     Stamp(kSearchEnd);
     Dispatch(fullSearch ? Shader::Pick : Shader::PickLevels, {}, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get(), motionTarget.get() }, 1, 1);
     Stamp(kPickEnd);
-    // With every copy still unread, this frame's verdict goes uncounted.
+    // With every copy still unread, this frame's verdict goes unread, which only delays finding a cut.
     if (MotionRead& read = motionReads[nextMotionRead]; read.staging && !read.pending)
     {
         const D3D11_BOX whole{ 0, 0, 0, 16, 1, 1 };
         context->CopySubresourceRegion(read.staging.get(), 0, 0, 0, 0, motionBuffer.get(), 0, &whole);
         read.pending = true;
+        read.scene = scene;
         nextMotionRead = (nextMotionRead + 1) % motionReads.size();
     }
     if (blocks)
@@ -4090,7 +4125,7 @@ void Depth::QueueNext(ID3D11Texture2D* source, uint64_t picture, const D3D11_TEX
     next.before = CaptureWorker();
     next.slot = 1 - jobSlot;
     next.value = Prepare(source, next.slot);
-    next.key = JobKey{ generation, picture, desc.Width, desc.Height, width, height, version };
+    next.key = JobKey{ generation, picture, desc.Width, desc.Height, width, height, version, scene };
     next.requestAt = now;
     next.requestedAt = Clock::now();
     next.number = ++jobs;
