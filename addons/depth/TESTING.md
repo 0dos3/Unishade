@@ -68,7 +68,11 @@ $env:UNISHADE_DEPTH_FAULT = "other-late@4:2000"
 Remove-Item Env:UNISHADE_DEPTH_FAULT
 ```
 
+`output-` plans replace what the model returns with made-up values before it becomes depth, such as `output-nan@3` for the third result, or `output-zeros@1+` for every one. `depth_fault.h` lists them. A result that can't be used should leave depth as it was, and three in a row from the other card should send the model back to Unishade's card. `depth_check` says what range of depth it read and fails if any value isn't a number between 0 and 1.
+
 After `other-removed`, the log should say the device was released and the model loaded again. After `other-hang`, it should say the model went back to Unishade's card and, at the end, that work was left to the system. After `other-late`, the late result should still become depth.
+
+If Windows' optional feature Graphics Tools is installed, `$env:UNISHADE_DEPTH_DEBUG = "1"` before a run has Direct3D's debug layers check everything the add-on does on both cards. The add-on logs what they find, and at the end how many errors and warnings there were. Runs are slower with it, so leave it out of the measurements in step 2.
 
 A real failure of the other card can only be made by hand, and changes the system, so do it only on a computer you may change: start a run with `--hold 3000` and, while it holds, disable the other card in Device Manager, then enable it again after it ends. Note what the log says, and whether `depth_check` ended on its own.
 
