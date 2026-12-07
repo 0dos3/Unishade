@@ -676,6 +676,8 @@ void ReprojectWhole(uint3 id : SV_DispatchThreadID)
     Depth[id.xy] = Anchor.Load(int3(motion.z > 0 ? from : int2(id.xy), 0));
 }
 
+)"
+                             R"(
 // The luminance at a place in the frame's pixels, between the luminance pixels around it.
 float LumaAt(Texture2D<float> luma, float2 place)
 {
@@ -699,44 +701,99 @@ static const float Unmatched = 0.04;
 // was behind. A moved place outside the anchor takes the nearest at its edge, as in ReprojectWhole. Where no motion is
 // trusted, the anchor stays as it was there, which is the depth Depth shows without this. Most pixels' blocks
 // all move alike, so a motion that brings the same place as the pixel's own block's is not tried again, and with only
-// one place to bring from no luminance is compared, which keeps a pan as cheap as moving the whole picture.
+// one place to bring from no luminance is compared.
 // A block and the eight around it, the block itself first, so the others are compared with it.
 static const int2 Around[9] = { int2(0, 0), int2(-1, -1), int2(0, -1), int2(1, -1), int2(-1, 0), int2(1, 0), int2(-1, 1), int2(0, 1), int2(1, 1) };
 
-[numthreads(16, 16, 1)]
-void Reproject(uint3 id : SV_DispatchThreadID)
+// The motions of the blocks around a group of Reproject's, read once for the group rather than nine times a pixel. A
+// block is wider than a group, so a group's pixels are all in its first pixel's block or the next one each way, and the
+// blocks around any of them are among the 4 by 4 from the one before. Those beyond the picture have no trusted motion.
+groupshared float4 Nearby[16];
+// The shift every trusted block around the group brings its pixels by, in z when they all agree and there is one, as on
+// most of a pan, so its pixels move as the whole picture's motion moves them, at the same cost.
+groupshared float4 Shared;
+
+// Where in the anchor the motion of the block at Around[i] from this pixel's brings the pixel from, or false where that
+// motion is not trusted.
+bool PlaceFrom(uint i, int2 block, int2 corner, uint2 pixel, out int2 from)
 {
+    int2 near = block + Around[i] - corner;
+    float4 motion = Nearby[near.y * 4 + near.x];
+    from = clamp(int2(pixel) + int2(round(motion.xy)), 0, int2(SourceSize) - 1);
+    return motion.z > 0;
+}
+
+[numthreads(16, 16, 1)]
+void Reproject(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint2 blocks = BlockCount();
+    int2 corner = int2(group.xy * 16 * LumaSize / SourceSize / BlockLuma) - 1;
+    if (thread < 16)
+    {
+        int2 at = corner + int2(thread % 4, thread / 4);
+        Nearby[thread] = all(at >= 0) && all(at < int2(blocks)) ? Motion[FirstBlock + at.y * blocks.x + at.x] : float4(0, 0, 0, 0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0)
+    {
+        float2 shift = 0;
+        bool found = false;
+        bool agree = true;
+        for (uint n = 0; n < 16; ++n)
+        {
+            float4 motion = Nearby[n];
+            if (motion.z <= 0)
+                continue;
+            agree = agree && (!found || all(round(motion.xy) == shift));
+            shift = round(motion.xy);
+            found = true;
+        }
+        Shared = float4(shift, found && agree ? 1 : 0, 0);
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (any(id.xy >= SourceSize))
         return;
-    uint2 blocks = BlockCount();
+    float4 common = Shared;
+    if (common.z > 0)
+    {
+        Depth[id.xy] = Anchor.Load(int3(clamp(int2(id.xy) + int2(common.xy), 0, int2(SourceSize) - 1), 0));
+        return;
+    }
     int2 block = int2(id.xy * LumaSize / SourceSize / BlockLuma);
-    int2 places[9];
-    uint count = 0;
+    // The first trusted place, and whether any other motion brings another.
+    int2 first = int2(id.xy);
+    bool found = false;
+    bool several = false;
+    int2 from;
     for (uint i = 0; i < 9; ++i)
     {
-        int2 neighbour = block + Around[i];
-        if (any(neighbour < 0) || any(neighbour >= int2(blocks)))
+        if (!PlaceFrom(i, block, corner, id.xy, from))
             continue;
-        float4 motion = Motion[FirstBlock + neighbour.y * blocks.x + neighbour.x];
-        int2 from = clamp(int2(id.xy) + int2(round(motion.xy)), 0, int2(SourceSize) - 1);
-        if (motion.z <= 0 || (count > 0 && all(from == places[0])))
-            continue;
-        places[count++] = from;
+        several = several || (found && any(from != first));
+        first = found ? first : from;
+        found = true;
     }
-    if (count <= 1)
+    if (!several)
     {
-        Depth[id.xy] = Anchor.Load(int3(count == 1 ? places[0] : int2(id.xy), 0));
+        Depth[id.xy] = Anchor.Load(int3(first, 0));
         return;
     }
     float here = LumaAt(CurrentLuma, float2(id.xy) + 0.5);
     float bestCost = 1e9;
     float bestDepth = 0;
     float farthest = 0;
-    for (uint j = 0; j < count; ++j)
+    bool firstSeen = false;
+    for (uint j = 0; j < 9; ++j)
     {
-        float depth = Anchor.Load(int3(places[j], 0));
+        if (!PlaceFrom(j, block, corner, id.xy, from))
+            continue;
+        bool isFirst = all(from == first);
+        if (isFirst && firstSeen)
+            continue;
+        firstSeen = firstSeen || isFirst;
+        float depth = Anchor.Load(int3(from, 0));
         // The first place wins unless another brings clearly more alike luminance, so one block keeps one motion.
-        float cost = abs(here - LumaAt(AnchorLuma, float2(places[j]) + 0.5)) + (j > 0 ? 0.01 : 0);
+        float cost = abs(here - LumaAt(AnchorLuma, float2(from) + 0.5)) + (isFirst ? 0 : 0.01);
         if (cost < bestCost)
         {
             bestCost = cost;
