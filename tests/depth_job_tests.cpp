@@ -7,6 +7,7 @@ using depth::JobKey;
 using depth::JobState;
 using depth::Publishable;
 using depth::Stall;
+using depth::Verdict;
 
 namespace
 {
@@ -57,5 +58,28 @@ int main()
     depth::StallLimits strict;
     strict.other = 0.5;
     ok &= Check(CheckStall(JobState::WaitingForOther, 0.6, -1, strict) == Stall::Cancel, "the limits can be changed");
+
+    // Unusable results in a row from the other card.
+    {
+        depth::UnusableStreak streak;
+        const auto bad = [](uint64_t job) { return Verdict{ job, 2, 5, true, false }; };
+        ok &= Check(!streak.Add(bad(1), 2, 5) && !streak.Add(bad(2), 2, 5), "two unusable results are not enough");
+        ok &= Check(streak.Add(bad(3), 2, 5) && streak.Count() == 0, "the third in a row sends the model back, and the count starts over");
+
+        depth::UnusableStreak reset;
+        reset.Add(bad(1), 2, 5);
+        reset.Add(bad(2), 2, 5);
+        ok &= Check(!reset.Add(Verdict{ 3, 2, 5, true, true }, 2, 5) && reset.Count() == 0, "a usable result ends the streak");
+        ok &= Check(!reset.Add(bad(4), 2, 5) && !reset.Add(bad(5), 2, 5), "and the count starts again from it");
+
+        depth::UnusableStreak stale;
+        stale.Add(bad(1), 2, 5);
+        stale.Add(bad(2), 2, 5);
+        ok &= Check(!stale.Add(bad(3), 3, 5) && stale.Count() == 2, "a result of a model built before does not count for the new one");
+        ok &= Check(!stale.Add(Verdict{ 4, 3, 5, true, false }, 3, 5) && stale.Count() == 1, "the new model starts its own count");
+        ok &= Check(!stale.Add(Verdict{ 5, 3, 4, true, false }, 3, 5) && stale.Count() == 1, "a result for images from before a switch does not count");
+        ok &= Check(!stale.Add(Verdict{ 6, 3, 5, false, false }, 3, 5) && stale.Count() == 1, "a result from Unishade's card does not count");
+        ok &= Check(!stale.Add(Verdict{ 4, 3, 5, true, false }, 3, 5) && stale.Count() == 1, "a verdict read after a later one is left out");
+    }
     return ok ? 0 : 1;
 }

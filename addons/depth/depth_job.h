@@ -29,6 +29,54 @@ inline bool Publishable(const JobKey& job, const JobKey& now)
            job.modelWidth == now.modelWidth && job.modelHeight == now.modelHeight && job.resources == now.resources;
 }
 
+// What the check of one result found, read a few frames after it became DEPTH, with what it was made with.
+struct Verdict
+{
+    uint64_t job = 0;        // which request it answered, counted up, so verdicts read late are known
+    uint64_t engine = 0;     // the model and card that made it, a new number each time the model is built
+    uint64_t generation = 0; // of Unishade's images it was made for
+    bool other = false;      // whether the other card ran the model
+    bool usable = false;
+};
+
+// Counts the other card's unusable results in a row, to send the model back to Unishade's card after three. Only verdicts
+// for the model and images in use now count, so a result from a card or capture that is gone cannot fail the one that
+// took its place, and a verdict read after a later one is left out.
+class UnusableStreak
+{
+public:
+    static constexpr unsigned kLimit = 3;
+
+    // True when this verdict is the third unusable one in a row, which starts the count over.
+    bool Add(const Verdict& verdict, uint64_t engine, uint64_t generation)
+    {
+        if (!verdict.other || verdict.engine != engine || verdict.generation != generation || verdict.job <= lastJob_)
+            return false;
+        if (verdict.engine != engine_)
+        {
+            engine_ = verdict.engine;
+            count_ = 0;
+        }
+        lastJob_ = verdict.job;
+        if (verdict.usable)
+        {
+            count_ = 0;
+            return false;
+        }
+        if (++count_ < kLimit)
+            return false;
+        count_ = 0;
+        return true;
+    }
+
+    unsigned Count() const { return count_; }
+
+private:
+    uint64_t engine_ = 0;
+    uint64_t lastJob_ = 0;
+    unsigned count_ = 0;
+};
+
 // Where the worker is with the estimate in flight.
 enum class JobState : uint8_t
 {
