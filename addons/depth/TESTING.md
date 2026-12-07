@@ -1,10 +1,10 @@
-# Testing Depth on two graphics cards
+# Testing Depth on other graphics cards
 
-Depth can move its model to a second graphics card, such as the one built into the processor of a laptop that also has a dedicated one. So far that has only been checked on a computer with one card standing in for two, so these are the steps for someone with two real cards to measure it. Everything runs in `depth_check`, which loads the add-on as Unishade does, without a window and without a game. No game is touched.
+Depth can move its model to a second graphics card, such as the one built into the processor of a laptop that also has a dedicated one. So far that has only been checked on a computer with one card standing in for two, so these are the steps for someone with two real cards to measure it. Depth has also only been measured on one dedicated NVIDIA card, so step 3 is for a computer whose games run on a card built into the processor, such as an Intel Iris Xe or Arc or an AMD Radeon 680M or 780M. Everything runs in `depth_check`, which loads the add-on as Unishade does, without a window and without a game. No game is touched.
 
 ## What you need
 
-- Windows 10 or 11 with two graphics cards that both have DirectX 12, such as an Intel or AMD card built into the processor and an NVIDIA or AMD dedicated one.
+- Windows 10 or 11 with two graphics cards that both have DirectX 12, such as an Intel or AMD card built into the processor and an NVIDIA or AMD dedicated one. For step 3 alone, one card built into the processor is enough.
 - A build of Unishade with the Depth add-on and `depth_check`:
 
   ```powershell
@@ -60,7 +60,25 @@ Then the same with work like a game's on Unishade's card before every frame, whi
 
 To repeat the whole set in a rotating order, so that heat and clock changes fall on every configuration alike, run the set again with the lines in another order. Five sets give the spread from run to run.
 
-## 3. Check how it fails
+## 3. Measure a card built into the processor
+
+Such a card shares the computer's memory and power with the processor, so the model may run slower than on a dedicated card, and half precision may help more there. Delete `Depth model precision.txt` from Unishade's data folder first, so the add-on times both precisions on this card, and note the two times it logs.
+
+Then run each precision with each limit on estimates a second, with work like a game's that takes 8 ms alone, counting the frames that would have missed 60 frames a second. `--rate 0` lifts the limit. Run them one after another, never two at once, and run the whole set three times in a different order each time:
+
+```powershell
+$common = @("--mode", "performance", "--frames", "300", "--scroll", "2", "--hold", "60", "--load", "8", "--deadline", "16.7", "--csv", "out\builtin.csv")
+& $check none $folder $image out\b-none @common
+foreach ($precision in 1, 2) {
+    foreach ($rate in 0, 5, 10, 15) {
+        & $check "$folder\Depth.dll" $folder $image "out\b-p$precision-r$rate" --gpu 0 --precision $precision --rate $rate @common
+    }
+}
+```
+
+If the 8 ms of work alone already misses 60 frames a second on this card, use `--load 4`. Each line of `out\builtin.csv` ends with the share of frames that missed, and each run's log says how often results became depth and how far depth trailed the picture.
+
+## 4. Check how it fails
 
 These make the add-on act out a failure, as `depth_fault.h` describes, and are only simulations of one:
 
@@ -82,9 +100,9 @@ If Windows' optional feature Graphics Tools is installed, `$env:UNISHADE_DEPTH_D
 
 A real failure of the other card can only be made by hand, and changes the system, so do it only on a computer you may change: start a run with `--hold 3000` and, while it holds, disable the other card in Device Manager, then enable it again after it ends. Note what the log says, and whether `depth_check` ended on its own.
 
-## 4. What to send
+## 5. What to send
 
-- `out\runs.csv` and every `out\*\frames.csv`.
+- `out\runs.csv`, `out\builtin.csv` and every `out\*\frames.csv`.
 - The console output of each run, which holds the add-on's log, including the summary it writes when it stops.
 - Both cards' `Graphics card:` lines, their driver versions and whether the computer is a laptop.
 
