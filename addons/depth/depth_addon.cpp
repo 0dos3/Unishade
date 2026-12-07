@@ -248,7 +248,7 @@ void Upsample(uint3 id : SV_DispatchThreadID)
     Depth[id.xy] = StoredDepth(sum / weights);
 }
 )"
-                             // MSVC takes a string literal of at most 16 KB, so the shaders are two, which make one.
+                             // MSVC takes a string literal of at most 16 KB, so the shaders are several, which make one.
                              R"(
 // Only with UNISHADE_DEPTH_MOTION, for testing: Upsample writes the anchor, depth made from an older frame, and every
 // frame Luma, Search and Pick find how far the whole picture moved since that frame, and ReprojectWhole moves the anchor
@@ -309,21 +309,31 @@ void CommitLuma(uint3 id : SV_DispatchThreadID)
 groupshared float Sums[256];
 groupshared float Pairs[256];
 
-// How well the picture now matches the anchor's picture moved by one shift, a group for each: the mean difference of
-// their luminance where they overlap, so a pixel of the picture now at p matches the anchor's at p plus the shift. A
-// shift that leaves less than half of the picture to compare is no match.
-[numthreads(256, 1, 1)]
-void Search(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+// The search at the coarse level, which UNISHADE_DEPTH_SEARCH=full leaves out: luminance at half of LumaSize, where the
+// same shifts reach twice as far, and then FineRadius each way around the best of them at LumaSize. Its scores follow
+// the coarse ones in Scores, from FineScores on.
+static const int FineRadius = 2;
+static const uint FineWidth = uint(2 * FineRadius + 1);
+static const uint FineScores = SearchWidth * SearchWidth;
+
+uint2 CoarseSize()
 {
-    int2 shift = int2(group.x % SearchWidth, group.x / SearchWidth) - SearchRadius;
-    uint count = LumaSize.x * LumaSize.y;
+    return max(LumaSize / 2, uint2(1, 1));
+}
+
+// How well the picture now matches the anchor's picture moved by one shift, both at size, in the group calling it:
+// the mean difference of their luminance where they overlap, so a pixel of the picture now at p matches the anchor's
+// at p plus the shift. A shift that leaves less than half of the picture to compare is no match. Thread 0 gets it.
+float Match(uint2 size, int2 shift, uint thread)
+{
+    uint count = size.x * size.y;
     float sum = 0;
     float pairs = 0;
     for (uint i = thread; i < count; i += 256)
     {
-        int2 at = int2(i % LumaSize.x, i / LumaSize.x);
+        int2 at = int2(i % size.x, i / size.x);
         int2 from = at + shift;
-        if (all(from >= 0) && all(from < int2(LumaSize)))
+        if (all(from >= 0) && all(from < int2(size)))
         {
             sum += abs(CurrentLuma.Load(int3(at, 0)) - AnchorLuma.Load(int3(from, 0)));
             pairs += 1;
@@ -341,31 +351,127 @@ void Search(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    if (thread == 0)
-        Scores[group.x] = asuint(Pairs[0] * 2 >= float(count) ? Sums[0] / Pairs[0] : 1e9);
+    return Pairs[0] * 2 >= float(count) ? Sums[0] / Pairs[0] : 1e9;
 }
 
+// Every shift of the search at LumaSize, a group for each.
+[numthreads(256, 1, 1)]
+void Search(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    float score = Match(LumaSize, int2(group.x % SearchWidth, group.x / SearchWidth) - SearchRadius, thread);
+    if (thread == 0)
+        Scores[group.x] = asuint(score);
+}
+
+// Luminance halved again, from AnchorLuma's LumaSize to CoarseSize, for the coarse search.
+[numthreads(16, 16, 1)]
+void Halve(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= CoarseSize()))
+        return;
+    float sum = 0;
+    for (uint y = 0; y < 2; ++y)
+        for (uint x = 0; x < 2; ++x)
+            sum += AnchorLuma.Load(int3(min(id.xy * 2 + uint2(x, y), LumaSize - 1), 0));
+    LumaTarget[id.xy] = sum / 4;
+}
+
+// Every shift of the search at CoarseSize, a group for each.
+[numthreads(256, 1, 1)]
+void SearchCoarse(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    float score = Match(CoarseSize(), int2(group.x % SearchWidth, group.x / SearchWidth) - SearchRadius, thread);
+    if (thread == 0)
+        Scores[group.x] = asuint(score);
+}
+
+// The best of the coarse shifts, in the group calling it, as a place in the search's grid.
+int2 BestCoarse(uint thread)
+{
+    float best = 1e9;
+    uint bestAt = 0;
+    for (uint i = thread; i < SearchWidth * SearchWidth; i += 256)
+    {
+        float score = asfloat(Scores[i]);
+        if (score < best)
+        {
+            best = score;
+            bestAt = i;
+        }
+    }
+    Sums[thread] = best;
+    Pairs[thread] = float(bestAt);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint step = 128; step > 0; step >>= 1)
+    {
+        if (thread < step && Sums[thread + step] < Sums[thread])
+        {
+            Sums[thread] = Sums[thread + step];
+            Pairs[thread] = Pairs[thread + step];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint at = uint(Pairs[0]);
+    GroupMemoryBarrierWithGroupSync();
+    return int2(at % SearchWidth, at / SearchWidth);
+}
+
+// The shifts around the best coarse one at LumaSize, a group for each, where a coarse pixel is two.
+[numthreads(256, 1, 1)]
+void SearchFine(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    int2 centre = 2 * (BestCoarse(thread) - SearchRadius);
+    float score = Match(LumaSize, centre + int2(group.x % FineWidth, group.x / FineWidth) - FineRadius, thread);
+    if (thread == 0)
+        Scores[FineScores + group.x] = asuint(score);
+}
+
+)"
+                             R"(
 groupshared float Best[1024];
 groupshared uint BestAt[1024];
 groupshared float Total[1024];
 groupshared float Counted[1024];
+groupshared float Second[1024];
 
-float Score(int2 at)
+// What Pick found, in Motion[0].z: only Trusted is followed. A picture without enough detail to tell shifts apart, such
+// as a night sky or a wall, is Flat, a best match at the edge of the search may be further still and is Beyond, a best
+// match about as good as another apart from it, as on a repeating pattern, or a poor one, is Ambiguous, and a picture
+// with detail whose best match stands out neither from the rest on average nor from the next best, as after a scene
+// cut, is Unexplained, however bright it is. On depth_check's pictures, a pan's best scored at most 0.17 of the average
+// and 0.45 of the next best, and a cut to another picture 0.45 and 0.82. A pan further than the search reaches matches poorly too, but better towards it, so its best is at
+// the edge and Beyond.
+static const float Trusted = 1;
+static const float Ambiguous = 0;
+static const float Flat = -1;
+static const float Beyond = -2;
+static const float Unexplained = -3;
+
+// A score is one shift's, and not a shift that left too little of the picture to compare.
+bool Valid(float score)
 {
-    return asfloat(Scores[at.y * SearchWidth + at.x]);
+    return score < 1e8;
+}
+
+// Where between a best score and the scores either side of it the true best lies, from a parabola through them, or 0
+// when one of them is no match.
+float Between(float before, float best, float after)
+{
+    float bend = before - 2 * best + after;
+    return bend > 0 && Valid(before) && Valid(after) ? clamp(0.5 * (before - after) / bend, -0.5, 0.5) : 0;
 }
 
 // Picks the shift that matched best, to a fraction of a luminance pixel from the scores beside it, in the frame's
-// pixels. It is only trusted when it matched well and clearly better than the shifts on average, which a scene cut or
-// a picture without detail does not: Motion[0] then says so in z, and w keeps the best score.
-[numthreads(1024, 1, 1)]
-void Pick(uint thread : SV_GroupIndex)
+// pixels, and says how far to trust it, as Trusted says. w keeps the best score. The grid of scores tells how much
+// detail the picture has, how far apart the best match is from the next and whether it is at the edge of the search;
+// with levels, the grid is the coarse one, and the best match and its fraction come from the fine scores around it.
+void PickFrom(uint thread, bool levels)
 {
     float score = thread < SearchWidth * SearchWidth ? asfloat(Scores[thread]) : 1e9;
     Best[thread] = score;
     BestAt[thread] = thread;
-    Total[thread] = score < 1e8 ? score : 0;
-    Counted[thread] = score < 1e8 ? 1 : 0;
+    Total[thread] = Valid(score) ? score : 0;
+    Counted[thread] = Valid(score) ? 1 : 0;
     GroupMemoryBarrierWithGroupSync();
     for (uint step = 512; step > 0; step >>= 1)
     {
@@ -381,35 +487,82 @@ void Pick(uint thread : SV_GroupIndex)
         }
         GroupMemoryBarrierWithGroupSync();
     }
+    // The best score apart from the best match and the shifts next to it, which a smooth match also scores well at.
+    int2 at = int2(BestAt[0] % SearchWidth, BestAt[0] / SearchWidth);
+    int2 here = int2(thread % SearchWidth, thread / SearchWidth);
+    Second[thread] = any(abs(here - at) > 1) ? score : 1e9;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 512; stride > 0; stride >>= 1)
+    {
+        if (thread < stride)
+            Second[thread] = min(Second[thread], Second[thread + stride]);
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (thread != 0)
         return;
     // Without a usable estimate in the anchor there is nothing to move.
     if (MotionTarget[AnchorRecord].x == 0)
     {
-        MotionTarget[0] = float4(0, 0, 0, 1e9);
+        MotionTarget[0] = float4(0, 0, Ambiguous, 1e9);
         return;
     }
-    int2 at = int2(BestAt[0] % SearchWidth, BestAt[0] / SearchWidth);
     float best = Best[0];
+    float2 place = float2(at - SearchRadius);
     float2 fraction = 0;
-    if (at.x > 0 && at.x < int(SearchWidth) - 1)
+    if (levels)
     {
-        float left = Score(at - int2(1, 0));
-        float right = Score(at + int2(1, 0));
-        float bend = left - 2 * best + right;
-        fraction.x = bend > 0 ? clamp(0.5 * (left - right) / bend, -0.5, 0.5) : 0;
+        uint fineAt = 0;
+        float fine = 1e9;
+        for (uint i = 0; i < FineWidth * FineWidth; ++i)
+        {
+            float candidate = asfloat(Scores[FineScores + i]);
+            if (candidate < fine)
+            {
+                fine = candidate;
+                fineAt = i;
+            }
+        }
+        int2 offset = int2(fineAt % FineWidth, fineAt / FineWidth);
+        if (offset.x > 0 && offset.x < int(FineWidth) - 1)
+            fraction.x = Between(asfloat(Scores[FineScores + fineAt - 1]), fine, asfloat(Scores[FineScores + fineAt + 1]));
+        if (offset.y > 0 && offset.y < int(FineWidth) - 1)
+            fraction.y = Between(asfloat(Scores[FineScores + fineAt - FineWidth]), fine, asfloat(Scores[FineScores + fineAt + FineWidth]));
+        // The coarse scores are of a smoother picture, so the fine best is what says how well it matched.
+        place = 2 * place + float2(offset - FineRadius);
+        best = fine;
     }
-    if (at.y > 0 && at.y < int(SearchWidth) - 1)
+    else
     {
-        float up = Score(at - int2(0, 1));
-        float down = Score(at + int2(0, 1));
-        float bend = up - 2 * best + down;
-        fraction.y = bend > 0 ? clamp(0.5 * (up - down) / bend, -0.5, 0.5) : 0;
+        uint bestAt = BestAt[0];
+        if (at.x > 0 && at.x < int(SearchWidth) - 1)
+            fraction.x = Between(asfloat(Scores[bestAt - 1]), best, asfloat(Scores[bestAt + 1]));
+        if (at.y > 0 && at.y < int(SearchWidth) - 1)
+            fraction.y = Between(asfloat(Scores[bestAt - SearchWidth]), best, asfloat(Scores[bestAt + SearchWidth]));
     }
     float mean = Counted[0] > 0 ? Total[0] / Counted[0] : 0;
-    bool trusted = best < 0.08 && best < 0.5 * mean;
-    float2 shift = (float2(at - SearchRadius) + fraction) * float2(SourceSize) / float2(LumaSize);
-    MotionTarget[0] = float4(shift, trusted ? 1 : 0, best);
+    float verdict = Trusted;
+    if (!Valid(best) || mean < 0.01)
+        verdict = Flat;
+    else if (any(at == 0) || any(at == int(SearchWidth) - 1))
+        verdict = Beyond;
+    else if (Best[0] >= 0.35 * mean && Best[0] >= 0.7 * Second[0])
+        verdict = Unexplained;
+    else if (best >= 0.08 || Best[0] >= 0.5 * mean || Best[0] >= 0.7 * Second[0])
+        verdict = Ambiguous;
+    float2 shift = (place + fraction) * float2(SourceSize) / float2(LumaSize);
+    MotionTarget[0] = float4(shift, verdict, best);
+}
+
+[numthreads(1024, 1, 1)]
+void Pick(uint thread : SV_GroupIndex)
+{
+    PickFrom(thread, false);
+}
+
+[numthreads(1024, 1, 1)]
+void PickLevels(uint thread : SV_GroupIndex)
+{
+    PickFrom(thread, true);
 }
 
 // A block is this many luminance pixels on a side, 64 of a frame's pixels, and BlockSearch looks this far each way from
@@ -593,7 +746,8 @@ void Reproject(uint3 id : SV_DispatchThreadID)
 }
 )";
 
-constexpr const char* kEntryPoints[] = { "Preprocess", "Peak", "Smooth", "Upsample", "Luma", "Search", "Pick", "Reproject", "BlockSearch", "CommitLuma", "ReprojectWhole" };
+constexpr const char* kEntryPoints[] = { "Preprocess", "Peak", "Smooth", "Upsample", "Luma", "Search", "Pick", "Reproject", "BlockSearch", "CommitLuma", "ReprojectWhole", "Halve", "SearchCoarse",
+                                         "SearchFine", "PickLevels" };
 // The shaders by name, in kEntryPoints' order, so a dispatch says which it runs.
 enum class Shader : size_t
 {
@@ -608,10 +762,15 @@ enum class Shader : size_t
     BlockSearch,
     CommitLuma,
     ReprojectWhole,
+    Halve,
+    SearchCoarse,
+    SearchFine,
+    PickLevels,
 };
-static_assert(static_cast<size_t>(Shader::ReprojectWhole) + 1 == std::size(kEntryPoints));
-// The shifts Search tries, as its SearchWidth squared.
+static_assert(static_cast<size_t>(Shader::PickLevels) + 1 == std::size(kEntryPoints));
+// The shifts Search and SearchCoarse try, as their SearchWidth squared, and SearchFine, as its FineWidth squared.
 constexpr UINT kShifts = 25 * 25;
+constexpr UINT kFineShifts = 5 * 5;
 // A block of BlockSearch's is this many of the shaders' luminance pixels on a side, each of which is 8 of a frame's.
 constexpr UINT kBlockLuma = 8;
 // Where the first block's motion is in the motion buffer, after the whole picture's and the anchor's record, as the
@@ -971,6 +1130,7 @@ private:
     void Dispatch(Shader shader, std::array<ID3D11ShaderResourceView*, 8> views, std::array<ID3D11UnorderedAccessView*, 8> targets, UINT x, UINT y);
     void Track();
     void ForgetAnchor();
+    void CollectMotion();
     void Reject(const Check& check);
     // How many blocks BlockSearch finds the motion of.
     UINT Blocks() const { return ((lumaWidth + kBlockLuma - 1) / kBlockLuma) * ((lumaHeight + kBlockLuma - 1) / kBlockLuma); }
@@ -1096,6 +1256,16 @@ private:
     bool anchorChanged = false;
     // The frame as Track reads it, when Unishade's texture can be read by a shader, and otherwise a copy of it.
     winrt::com_ptr<ID3D11ShaderResourceView> colorView;
+    // What Pick found, read a few frames later without waiting.
+    struct MotionRead
+    {
+        winrt::com_ptr<ID3D11Buffer> staging;
+        bool pending = false;
+    };
+    std::array<MotionRead, 4> motionReads;
+    size_t nextMotionRead = 0;
+    // How many frames Pick found each verdict for, from Trusted to Unexplained, as the shaders' Trusted says.
+    std::array<unsigned long long, 5> verdicts{};
     // Whether an estimate was offered to the anchor for these images. Whether one was usable, and so whether the anchor
     // holds anything, only the graphics card knows, in the motion buffer's anchor record, so nothing waits to read it.
     bool anchorOffered = false;
@@ -1110,6 +1280,12 @@ private:
     std::array<winrt::com_ptr<ID3D11Texture2D>, 2> lumas; // of the anchor's frame and of the frame now
     std::array<winrt::com_ptr<ID3D11UnorderedAccessView>, 2> lumaTargets;
     std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 2> lumaViews;
+    // Both halved again for the coarse search, unless UNISHADE_DEPTH_SEARCH=full has Search try every shift at the
+    // luminance's size instead, which the coarse search is measured against.
+    bool fullSearch = false;
+    std::array<winrt::com_ptr<ID3D11Texture2D>, 2> coarse;
+    std::array<winrt::com_ptr<ID3D11UnorderedAccessView>, 2> coarseTargets;
+    std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 2> coarseViews;
     winrt::com_ptr<ID3D11Buffer> scores;
     winrt::com_ptr<ID3D11UnorderedAccessView> scoresTarget;
     winrt::com_ptr<ID3D11Buffer> motionBuffer;
@@ -1414,6 +1590,11 @@ Depth::Depth(const UnishadeHost& unishade) : host(unishade), directory(Wide(unis
         }
         else
             Log(UNISHADE_LOG_WARNING, "UNISHADE_DEPTH_MOTION is %s, which is none of 1, global and local, so depth does not follow motion.", mode);
+    }
+    if (char search[8] = ""; motion && GetEnvironmentVariableA("UNISHADE_DEPTH_SEARCH", search, sizeof(search)) > 0 && std::string_view(search) == "full")
+    {
+        fullSearch = true;
+        Log(UNISHADE_LOG_INFO, "UNISHADE_DEPTH_SEARCH is full, so motion is found by trying every shift at the luminance's size, for testing.");
     }
     // Experimental: the next estimate waits behind the one in flight on Unishade's card, as QueueNext says.
     if (char mode[2] = ""; GetEnvironmentVariableA("UNISHADE_DEPTH_PIPELINE", mode, sizeof(mode)) == 1 && (mode[0] == '1' || mode[0] == '2'))
@@ -2754,10 +2935,18 @@ void Depth::ReleaseShared()
     lumaViews = {};
     lumaTargets = {};
     lumas = {};
+    coarseViews = {};
+    coarseTargets = {};
+    coarse = {};
     scoresTarget = nullptr;
     scores = nullptr;
     motionView = nullptr;
     motionTarget = nullptr;
+    for (MotionRead& read : motionReads)
+    {
+        read.staging = nullptr;
+        read.pending = false;
+    }
     motionBuffer = nullptr;
     currentView = nullptr;
     currentCopy = nullptr;
@@ -2920,8 +3109,16 @@ void Depth::CreateShared()
             winrt::check_hresult(device->CreateUnorderedAccessView(lumas[i].get(), nullptr, lumaTargets[i].put()));
             winrt::check_hresult(device->CreateShaderResourceView(lumas[i].get(), nullptr, lumaViews[i].put()));
         }
+        lumaDesc.Width = std::max(lumaWidth / 2, 1u);
+        lumaDesc.Height = std::max(lumaHeight / 2, 1u);
+        for (size_t i = 0; i < coarse.size(); ++i)
+        {
+            winrt::check_hresult(device->CreateTexture2D(&lumaDesc, nullptr, coarse[i].put()));
+            winrt::check_hresult(device->CreateUnorderedAccessView(coarse[i].get(), nullptr, coarseTargets[i].put()));
+            winrt::check_hresult(device->CreateShaderResourceView(coarse[i].get(), nullptr, coarseViews[i].put()));
+        }
         D3D11_BUFFER_DESC structured{};
-        structured.ByteWidth = kShifts * 4;
+        structured.ByteWidth = (kShifts + kFineShifts) * 4;
         structured.Usage = D3D11_USAGE_DEFAULT;
         structured.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
         structured.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
@@ -2935,6 +3132,15 @@ void Depth::CreateShared()
         winrt::check_hresult(device->CreateBuffer(&structured, nullptr, motionBuffer.put()));
         winrt::check_hresult(device->CreateUnorderedAccessView(motionBuffer.get(), nullptr, motionTarget.put()));
         winrt::check_hresult(device->CreateShaderResourceView(motionBuffer.get(), nullptr, motionView.put()));
+        D3D11_BUFFER_DESC staging{};
+        staging.ByteWidth = 16;
+        staging.Usage = D3D11_USAGE_STAGING;
+        staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (MotionRead& read : motionReads)
+        {
+            read.pending = false;
+            winrt::check_hresult(device->CreateBuffer(&staging, nullptr, read.staging.put()));
+        }
     }
     ForgetAnchor();
     const UINT values[8] = { sourceWidth, sourceHeight, static_cast<UINT>(width), static_cast<UINT>(height), kRowBytes / (halfInput ? 2 : 4),
@@ -2975,6 +3181,30 @@ void Depth::Reject(const Check& check)
             later.previousPicture = check.previousPicture;
             later.previousShownAt = check.previousShownAt;
         }
+}
+
+// Reads the copies of Pick's verdicts that are done, oldest first, without waiting, and counts them.
+void Depth::CollectMotion()
+{
+    for (size_t n = 0; n < motionReads.size(); ++n)
+    {
+        MotionRead& read = motionReads[(nextMotionRead + n) % motionReads.size()];
+        if (!read.pending)
+            continue;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT result = context->Map(read.staging.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (result == DXGI_ERROR_WAS_STILL_DRAWING)
+            break;
+        read.pending = false;
+        if (FAILED(result))
+            continue;
+        float found[4];
+        std::memcpy(found, mapped.pData, sizeof(found));
+        context->Unmap(read.staging.get(), 0);
+        const int verdict = static_cast<int>(found[2]);
+        if (verdict <= 1 && verdict >= -3)
+            ++verdicts[static_cast<size_t>(1 - verdict)];
+    }
 }
 
 // Empties the anchor, so DEPTH stays at the far plane until a usable estimate for these images arrives, as it does
@@ -3394,6 +3624,9 @@ void Depth::LogFigures()
     // Every result became DEPTH as its check decided on the graphics card. Only reading the verdicts back can miss some,
     // so those are counted apart and not taken as usable.
     if (motion)
+        Log(UNISHADE_LOG_INFO, "Of the frames whose motion was read, %llu were trusted, %llu ambiguous, %llu too flat, %llu moved further than the "
+                               "search reaches and %llu matched nothing.", verdicts[0], verdicts[1], verdicts[2], verdicts[3], verdicts[4]);
+    if (motion)
         Log(UNISHADE_LOG_INFO, "Depth followed motion on %llu of %llu frames, %s.", static_cast<unsigned long long>(tracked),
             static_cast<unsigned long long>(framesSeen), colorView ? "reading Unishade's frame" : "from a copy of Unishade's frame");
     Log(UNISHADE_LOG_INFO, "Since starting: %llu results were made into DEPTH, of which their checks found %llu usable and %llu unusable, which "
@@ -3472,6 +3705,7 @@ void Depth::Frame(const UnishadeFrame& frame)
     }
     CollectFrameTimers(false);
     CollectChecks(false);
+    CollectMotion();
     if (debug)
         DrainDebug(device.get());
     wantedKind = static_cast<OtherKind>(std::clamp(static_cast<int>(frame.settings[kOtherGpuSetting][0]), 0, 3));
@@ -3782,11 +4016,32 @@ void Depth::Track()
     Stamp(kTrackCopyEnd);
     Dispatch(Shader::Luma, { frameView }, { nullptr, nullptr, nullptr, nullptr, nullptr, lumaTargets[1].get() }, (lumaWidth + 15) / 16, (lumaHeight + 15) / 16);
     Stamp(kTrackLumaEnd);
-    Dispatch(Shader::Search, { nullptr, nullptr, nullptr, nullptr, lumaViews[0].get(), lumaViews[1].get() }, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get() },
-             kShifts, 1);
+    if (fullSearch)
+        Dispatch(Shader::Search, { nullptr, nullptr, nullptr, nullptr, lumaViews[0].get(), lumaViews[1].get() },
+                 { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get() }, kShifts, 1);
+    else
+    {
+        const UINT coarseWidth = std::max(lumaWidth / 2, 1u);
+        const UINT coarseHeight = std::max(lumaHeight / 2, 1u);
+        for (size_t i = 0; i < coarse.size(); ++i)
+            Dispatch(Shader::Halve, { nullptr, nullptr, nullptr, nullptr, lumaViews[i].get() }, { nullptr, nullptr, nullptr, nullptr, nullptr, coarseTargets[i].get() },
+                     (coarseWidth + 15) / 16, (coarseHeight + 15) / 16);
+        Dispatch(Shader::SearchCoarse, { nullptr, nullptr, nullptr, nullptr, coarseViews[0].get(), coarseViews[1].get() },
+                 { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get() }, kShifts, 1);
+        Dispatch(Shader::SearchFine, { nullptr, nullptr, nullptr, nullptr, lumaViews[0].get(), lumaViews[1].get() },
+                 { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get() }, kFineShifts, 1);
+    }
     Stamp(kSearchEnd);
-    Dispatch(Shader::Pick, {}, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get(), motionTarget.get() }, 1, 1);
+    Dispatch(fullSearch ? Shader::Pick : Shader::PickLevels, {}, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scoresTarget.get(), motionTarget.get() }, 1, 1);
     Stamp(kPickEnd);
+    // With every copy still unread, this frame's verdict goes uncounted.
+    if (MotionRead& read = motionReads[nextMotionRead]; read.staging && !read.pending)
+    {
+        const D3D11_BOX whole{ 0, 0, 0, 16, 1, 1 };
+        context->CopySubresourceRegion(read.staging.get(), 0, 0, 0, 0, motionBuffer.get(), 0, &whole);
+        read.pending = true;
+        nextMotionRead = (nextMotionRead + 1) % motionReads.size();
+    }
     if (blocks)
         Dispatch(Shader::BlockSearch, { nullptr, nullptr, nullptr, nullptr, lumaViews[0].get(), lumaViews[1].get() }, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, motionTarget.get() },
                  Blocks(), 1);
