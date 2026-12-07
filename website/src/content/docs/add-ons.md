@@ -49,6 +49,8 @@ Depth from the other card arrives a little later, and effects show the last dept
 - **Returns depth that can't be used** three times in a row, such as values that aren't numbers or nothing but zeros. Depth tries it again later.
 - **Can't share memory or a fence with Unishade's card**, or lacks something else the model needs. Depth doesn't try it again until Unishade starts again.
 
+On Windows, Depth downloads its model twice, with half-precision weights and with full-precision ones. Which runs faster depends on the graphics card and its driver: some cards run the full-precision one nearly three times as fast. So the first time the model runs on a card, or after its driver changes, Depth times both, which makes that start take a few seconds longer, and keeps the faster. The choice is saved in `Depth model precision.txt` in Unishade's data folder, and the settings say which one the model runs with. Delete that file to have Depth time them again.
+
 On Windows, Depth checks every result on the graphics card before effects see it. A result that can't be used leaves depth as it was, and the log says so.
 
 Depth never shows a result that was made for another game, capture or picture size. A result that arrives after one of those changed is dropped, and depth stays empty until the next one arrives.

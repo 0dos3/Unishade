@@ -3,7 +3,8 @@
 // shares, makes the model's input from it and turns the model's output into DEPTH. The model runs on a worker thread
 // and can take longer than a frame: frames that arrive meanwhile are skipped, and DEPTH keeps the last estimate.
 //
-// The files it needs are in its folder with it: depth-anything-v2-small.onnx, onnxruntime.dll and DirectML.dll.
+// The files it needs are in its folder with it: depth-anything-v2-small.onnx, onnxruntime.dll and DirectML.dll, and
+// depth-anything-v2-small-fp32.onnx when it was downloaded, which LoadModel times against the first.
 //
 // The model can also run on another graphics card, as depth_placement.h decides. Shrinking the frame and making DEPTH
 // stay on Unishade's card, which holds the frame and DEPTH, so only the model's input and output cross, a few
@@ -15,6 +16,7 @@
 #include "depth_job.h"
 #include "depth_model.h"
 #include "depth_placement.h"
+#include "depth_precision.h"
 #include "depth_shared.h"
 #include "depth_stats.h"
 #include <unishade_addon.h>
@@ -50,6 +52,9 @@ using Clock = std::chrono::steady_clock;
 using namespace depth;
 
 constexpr wchar_t kModelFile[] = L"" DEPTH_MODEL_FILE;
+// The same model exported with float32 weights, which some cards run several times faster than the float16 export above
+// and others slower, as depth_precision.h says. An install from before it was downloaded has only the other.
+constexpr wchar_t kFullModelFile[] = L"depth-anything-v2-small-fp32.onnx";
 // The model's input and output go between the Direct3D 11 and 12 devices in textures, since only textures can be
 // shared between them, and DirectML takes buffers. The textures hold the values in order, in rows of this many bytes,
 // so Direct3D 12 copies them to and from packed buffers. Rows this wide keep the largest input under 16384 of them.
@@ -411,6 +416,7 @@ bool WaitFor(ID3D12Fence* fence, uint64_t value, DWORD timeout)
 
 void CreateLists(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, winrt::com_ptr<ID3D12CommandAllocator>& allocator,
                  winrt::com_ptr<ID3D12GraphicsCommandList>& list, const wchar_t* name);
+winrt::com_ptr<ID3D12Resource> CreateD3D12Buffer(ID3D12Device* device, UINT64 bytes);
 
 // The model and everything its runs use on the card it runs on, kept together so it is released together, and only once
 // no graphics card still uses any of it.
@@ -518,6 +524,9 @@ private:
     void Log(UnishadeLogLevel level, const char* format, ...);
     void ListAdapters(IDXGIFactory4* factory, const LUID& unishade);
     std::wstring PickedFile() const;
+    std::unique_ptr<DepthModel> LoadModel(Engine& made, IDXGIAdapter1* card);
+    std::unique_ptr<DepthModel> LoadExport(Engine& made, Precision precision);
+    double TimeModel(DepthModel& model, Engine& made);
     void ChooseOther(OtherKind kind);
     double Seconds() const;
     void CreateD3D12();
@@ -595,6 +604,11 @@ private:
     // WARP, which a test picked for the other card, and whose model returns nothing but zeros. Its unusable results do not
     // send the model back, so tests of the path between the cards still run on it.
     bool knownZeros = false;
+    // Which export of the model each card ran faster, read from PrecisionFile when the worker first needs it. Only the
+    // worker touches them; the precision of the model in use is for the controls.
+    std::vector<PrecisionChoice> precisionChoices;
+    bool precisionChoicesRead = false;
+    std::atomic<int> modelPrecision = -1; // a Precision, or -1 before a model was built
 
     // Direct3D 11, which Unishade's frames and DEPTH are opened on. Only the main thread uses it.
     winrt::com_ptr<ID3D11Device5> device;
@@ -983,6 +997,121 @@ void Depth::ListAdapters(IDXGIFactory4* factory, const LUID& unishade)
     }
 }
 
+// The file the faster export of the model is kept in for each card, in Unishade's data folder, so it is timed once per
+// card and driver rather than each time Unishade starts.
+std::wstring PrecisionFile(const UnishadeHost& host)
+{
+    return Wide(host.dataFolder ? host.dataFolder : "") + L"Depth model precision.txt";
+}
+
+// A card's identity, as AdapterId has it, with its driver's version, since a new driver can change which export is
+// faster. Empty for a card drawn by the processor, such as WARP, which only tests use and which takes seconds a run.
+std::string CardKey(IDXGIAdapter1* card)
+{
+    DXGI_ADAPTER_DESC1 desc{};
+    if (!card || FAILED(card->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+        return {};
+    LARGE_INTEGER version{};
+    const bool known = SUCCEEDED(card->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version));
+    char key[96];
+    std::snprintf(key, sizeof(key), "%04X:%04X:%08X %u.%u.%u.%u", desc.VendorId, desc.DeviceId, desc.SubSysId,
+                  known ? HIWORD(version.HighPart) : 0, known ? LOWORD(version.HighPart) : 0, known ? HIWORD(version.LowPart) : 0,
+                  known ? LOWORD(version.LowPart) : 0);
+    return key;
+}
+
+std::unique_ptr<DepthModel> Depth::LoadExport(Engine& made, Precision precision)
+{
+    auto model = std::make_unique<DepthModel>();
+    model->Load(directory, precision == Precision::Full ? kFullModelFile : kModelFile, width, height, made.device.get());
+    model->Queue()->SetName(made.other ? L"Depth: the model's queue on the other card" : L"Depth: the model's queue on Unishade's card");
+    return model;
+}
+
+// How long the model takes on its card, in milliseconds: the middle of five runs, after two that let DirectML settle,
+// each from handing it over to its queue's fence. The buffers it runs on are only for this; the run path binds its own.
+double Depth::TimeModel(DepthModel& model, Engine& made)
+{
+    const UINT64 pixels = static_cast<UINT64>(width) * height;
+    const winrt::com_ptr<ID3D12Resource> timedInput = CreateD3D12Buffer(made.device.get(), 3 * pixels * (model.HalfInput() ? 2 : 4));
+    const winrt::com_ptr<ID3D12Resource> timedOutput = CreateD3D12Buffer(made.device.get(), pixels * (model.HalfOutput() ? 2 : 4));
+    model.Bind(timedInput.get(), timedOutput.get());
+    winrt::com_ptr<ID3D12Fence> finished;
+    winrt::check_hresult(made.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(finished.put())));
+    std::vector<double> times;
+    for (uint64_t run = 1; run <= 7; ++run)
+    {
+        const double started = Seconds();
+        model.Run();
+        winrt::check_hresult(model.Queue()->Signal(finished.get(), run));
+        // A removed device's fence reads as reached, which would time nothing.
+        if (!WaitFor(finished.get(), run, 10000) || made.Removed())
+            throw std::runtime_error("The graphics card did not finish timing the model.");
+        if (run > 2)
+            times.push_back((Seconds() - started) * 1000);
+    }
+    return MedianOf(times);
+}
+
+// Builds the model with the export that runs faster on this card. A card measured before with the same driver gets the
+// export it ran faster; otherwise both are timed, one after the other so only one is in the card's memory at a time,
+// and the faster is remembered. UNISHADE_DEPTH_PRECISION, half or full, sets the export for tests.
+std::unique_ptr<DepthModel> Depth::LoadModel(Engine& made, IDXGIAdapter1* card)
+{
+    char forced[5] = "";
+    const DWORD forcedLength = GetEnvironmentVariableA("UNISHADE_DEPTH_PRECISION", forced, sizeof(forced));
+    const auto use = [&](Precision precision) {
+        modelPrecision = static_cast<int>(precision);
+        return LoadExport(made, precision);
+    };
+    if (forcedLength == 4 && (std::strcmp(forced, "half") == 0 || std::strcmp(forced, "full") == 0))
+    {
+        Log(UNISHADE_LOG_INFO, "UNISHADE_DEPTH_PRECISION is %s, so the model runs at that precision, for testing.", forced);
+        return use(std::strcmp(forced, "full") == 0 ? Precision::Full : Precision::Half);
+    }
+    const std::string key = CardKey(card);
+    if (key.empty() || GetFileAttributesW((directory + kFullModelFile).c_str()) == INVALID_FILE_ATTRIBUTES)
+        return use(Precision::Half);
+    if (!precisionChoicesRead)
+    {
+        precisionChoicesRead = true;
+        if (FILE* file = nullptr; _wfopen_s(&file, PrecisionFile(host).c_str(), L"rb") == 0 && file)
+        {
+            std::string text;
+            char chunk[512];
+            for (size_t read; (read = std::fread(chunk, 1, sizeof(chunk), file)) > 0 && text.size() < 65536;)
+                text.append(chunk, read);
+            std::fclose(file);
+            precisionChoices = ParsePrecisionChoices(text);
+        }
+    }
+    if (const PrecisionChoice* known = FindPrecisionChoice(precisionChoices, key))
+        return use(known->precision);
+
+    const double started = Seconds();
+    std::unique_ptr<DepthModel> half = LoadExport(made, Precision::Half);
+    const double halfMs = TimeModel(*half, made);
+    half.reset();
+    std::unique_ptr<DepthModel> full = LoadExport(made, Precision::Full);
+    const double fullMs = TimeModel(*full, made);
+    const Precision faster = Faster(halfMs, fullMs);
+    RememberPrecision(precisionChoices, key, faster);
+    if (FILE* file = nullptr; _wfopen_s(&file, PrecisionFile(host).c_str(), L"wb") == 0 && file)
+    {
+        const std::string text = FormatPrecisionChoices(precisionChoices);
+        std::fwrite(text.data(), 1, text.size(), file);
+        std::fclose(file);
+    }
+    Log(UNISHADE_LOG_INFO, "On %s, the model took %.1f ms with half-precision weights and %.1f ms with full-precision ones, so it runs with %s "
+                           "ones, which Depth remembers for this card and driver. Timing both took %.0f ms.",
+        made.other ? otherName.c_str() : "Unishade's graphics card", halfMs, fullMs, faster == Precision::Full ? "full-precision" : "half-precision",
+        (Seconds() - started) * 1000);
+    modelPrecision = static_cast<int>(faster);
+    if (faster == Precision::Full)
+        return full;
+    full.reset();
+    return LoadExport(made, Precision::Half);
+}
 // The file a card picked under Depth's settings is kept in, in Unishade's data folder: Unishade keeps only the settings
 // add-ons list, and a card can only be picked from the cards this computer has.
 std::wstring Depth::PickedFile() const
@@ -1709,9 +1838,7 @@ void Depth::Worker()
                 if (!loading->other)
                     loading->device = d3d12;
                 Act(Fault::ModelLoad, loads, "The model could not be built.");
-                loading->model = std::make_unique<DepthModel>();
-                loading->model->Load(directory, kModelFile, width, height, loading->device.get());
-                loading->model->Queue()->SetName(loading->other ? L"Depth: the model's queue on the other card" : L"Depth: the model's queue on Unishade's card");
+                loading->model = LoadModel(*loading, loading->other ? otherAdapter.get() : adapter.get());
                 CreateTimer(*loading);
                 loading->width = width;
                 loading->serial = ++engineSerials;
@@ -2649,7 +2776,10 @@ void Depth::Ui(const UnishadeUi& ui)
     }
     const std::string where = requestOther != runsOnOther
                                   ? "The model is moving to " + (requestOther ? otherName : std::string("Unishade's graphics card")) + "."
-                                  : std::string("The model runs on ") + ModelCard() + ".";
+                                  : std::string("The model runs on ") + ModelCard() +
+                                        (modelPrecision == static_cast<int>(Precision::Full) ? ", with full-precision weights."
+                                         : modelPrecision == static_cast<int>(Precision::Half) ? ", with half-precision weights."
+                                                                                              : ".");
     ui.text(&ui, where.c_str());
     if (!placement.Reason().empty())
         ui.text(&ui, placement.Reason().c_str());

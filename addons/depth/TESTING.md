@@ -11,7 +11,7 @@ Depth can move its model to a second graphics card, such as the one built into t
   cmake --build build --config Release --target depth_addon depth_check
   ```
 
-- A folder holding `Depth.dll` from the build together with the files the add-on downloads: `onnxruntime.dll`, `DirectML.dll` and `depth-anything-v2-small.onnx`. Installing Depth from Unishade's Add-ons page puts them all in one folder.
+- A folder holding `Depth.dll` from the build together with the files the add-on downloads: `onnxruntime.dll`, `DirectML.dll`, `depth-anything-v2-small.onnx` and `depth-anything-v2-small-fp32.onnx`. Installing Depth from Unishade's Add-ons page puts them all in one folder.
 - A picture to run through it, such as `website\src\assets\shots\game-before.jpg`.
 
 While measuring, close games, video, browsers and anything else that uses a graphics card, keep a laptop plugged in, and keep the same power plan for every run. Measurements from runs that shared a card with other work can't be compared.
@@ -25,6 +25,8 @@ build\Release\depth_check.exe <add-on folder>\Depth.dll <add-on folder> website\
 ```
 
 The add-on writes a `Graphics card:` line for each card, with its name, its identity (vendor, device and subsystem), its LUID, its memory, whether it is built into the processor, and `Unishade draws with it` on the card `depth_check` draws with. `depth_check` draws with the first card Windows lists. If that is not the card you want the game on, set `depth_check.exe` to that card under Windows' graphics settings and check the line again. Note both cards' lines and driver versions.
+
+The first time the model runs on a card with a driver, the add-on times it with half-precision and with full-precision weights, logs both times and keeps the faster in `Depth model precision.txt` in Unishade's data folder. Note those lines too. Delete that file to have it time them again, or set `$env:UNISHADE_DEPTH_PRECISION` to `half` or `full` to run one without timing.
 
 ## 2. Measure where the model runs
 

@@ -5,6 +5,7 @@ Unishade downloads these files when you install the Depth add-on on its Add-ons 
 - `onnxruntime.dll`: ONNX Runtime 1.24.4 with the DirectML execution provider, from the `Microsoft.ML.OnnxRuntime.DirectML` NuGet package (`runtimes/win-x64/native/onnxruntime.dll`). MIT license, Microsoft Corporation.
 - `DirectML.dll`: DirectML 1.15.4, from the `Microsoft.AI.DirectML` NuGet package (`bin/x64-win/DirectML.dll`). Microsoft Software License Terms, which allow redistribution in applications; the terms are in `LICENSE.txt` of that package.
 - `depth-anything-v2-small.onnx`: Depth Anything V2 Small (ViT-S), float16 ONNX export `onnx/model_fp16.onnx` from [onnx-community/depth-anything-v2-small](https://huggingface.co/onnx-community/depth-anything-v2-small), saved under this name. Apache-2.0 license. Model by Lihe Yang and others, [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2).
+- `depth-anything-v2-small-fp32.onnx`, Windows only: the same model as its float32 ONNX export `onnx/model.onnx` from the same repository and commit, saved under this name. Same license and authors. Some graphics cards run it much faster than the float16 export, so Depth times both once on each card and driver and keeps the faster.
 
 The host builds against the ONNX Runtime 1.24.4 headers, so replace `onnxruntime.dll` only with the same or a newer 1.x release of the DirectML build. The model must be a Depth Anything V2 export with `batch_size`, `height` and `width` as its free input dimensions and float32 or float16 tensors.
 
